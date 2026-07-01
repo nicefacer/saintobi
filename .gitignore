@@ -1,0 +1,25 @@
+# Credentials
+**/config.py
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# CSV data (auto-generated)
+**/CSV FILES/
+
+# JSON learned params (auto-generated)
+**/learned_params.json
+
+# Virtual environment
+venv/
+.env/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+Thumbs.db
+.DS_Store
