@@ -94,9 +94,18 @@ async def _run_prediction_cycle(page):
     now = datetime.now()
     cutoff = now + timedelta(hours=5)
 
-    # Collect matches from Today
+    # Collect matches from Today (base page)
     matches = await _collect_matches(page)
-    print(f"[Prematch] Found {len(matches)} matches on page")
+
+    # If few matches on base page, try time-batch pages (time=5,6,7...)
+    if len(matches) < 10:
+        print(f"[Prematch] Only {len(matches)} matches on base page, checking time-batch pages...")
+        batch_matches = await _collect_from_time_batches(page, min_matches=15)
+        existing_urls = {m['url'] for m in matches}
+        for m in batch_matches:
+            if m['url'] not in existing_urls:
+                matches.append(m)
+        print(f"[Prematch] After time-batch check: {len(matches)} total matches")
 
     upcoming = []
     for m in matches:
@@ -366,6 +375,39 @@ async def _collect_matches(page):
 
     print(f"[Prematch] Collected {len(result)} matches from page")
     return result
+
+async def _collect_from_time_batches(page, min_matches=10, max_batches=20):
+    """Try time=N URL parameter to collect matches from different time windows."""
+    all_batch = []
+    existing_urls = set()
+    for time_val in range(5, 5 + max_batches):
+        time_url = f"https://www.sportybet.com/ng/m/sport/football/today?source=home&time={time_val}&sort=0"
+        try:
+            await asyncio.wait_for(
+                page.goto(time_url, timeout=20000, waitUntil='domcontentloaded'),
+                timeout=25
+            )
+            await stealth.stealth_sleep(2, 3)
+            batch = await _collect_matches(page)
+            new_count = 0
+            for m in batch:
+                if m['url'] not in existing_urls:
+                    existing_urls.add(m['url'])
+                    all_batch.append(m)
+                    new_count += 1
+            print(f"[Prematch]   time={time_val}: +{new_count} new matches")
+            if len(all_batch) >= min_matches:
+                break
+        except Exception as e:
+            print(f"[Prematch]   time={time_val}: error - {e}")
+            continue
+    # Navigate back to base URL
+    try:
+        await page.goto(PREMATCH_URL, timeout=20000, waitUntil='domcontentloaded')
+        await stealth.stealth_sleep(2, 3)
+    except:
+        pass
+    return all_batch
 
 async def _select_date(page, label):
     """Select a date from the date pulldown menu."""
