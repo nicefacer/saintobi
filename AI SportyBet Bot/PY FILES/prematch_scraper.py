@@ -106,6 +106,7 @@ async def _run_prediction_cycle(page):
         if m['url'] not in existing_urls:
             matches.append(m)
     print(f"[Prematch] Total matches collected: {len(matches)}")
+    _print_matches_table(matches, "ALL matches found")
 
     # Filter to 5h window and compute combined odds
     upcoming = []
@@ -124,6 +125,8 @@ async def _run_prediction_cycle(page):
         except:
             pass
 
+    _print_matches_table(upcoming, f"Matches in 5h window (combined odds: {combined_odds:.1f})")
+
     # Check combined odds threshold (target: 200+)
     if combined_odds < 200:
         print(f"[Prematch] Today insufficient (combined odds: {combined_odds:.1f} < 200). Trying Tomorrow...")
@@ -141,14 +144,26 @@ async def _run_prediction_cycle(page):
                         combined_odds *= m['ft_odds'][1]
             except:
                 pass
-        print(f"[Prematch] After Tomorrow: {len(upcoming)} matches, combined odds: {combined_odds:.1f}")
+        _print_matches_table(upcoming, f"After Tomorrow (combined odds: {combined_odds:.1f})")
 
     if not upcoming or combined_odds < 200:
-        msg = f"No high-confidence predictions this cycle"
+        body = f"No high-confidence predictions this cycle"
         if upcoming:
-            msg += f" (combined odds {combined_odds:.1f} < 200)"
-        print(f"\n[Prematch] {msg}")
-        notification.send_notification(f"📭 *saint obi Prediction Report*\n{msg}")
+            body += f" (combined odds {combined_odds:.1f} < 200)"
+        print(f"\n[Prematch] {body}")
+        # Send match evidence to Telegram
+        lines = [body, ""]
+        for m in upcoming:
+            f1, fx, f2 = m.get('ft_odds', (None, None, None))
+            odds_str = f"1={f1 or '-'} X={fx or '-'} 2={f2 or '-'}" if any([f1, fx, f2]) else "no odds"
+            lines.append(
+                f"*{m['home']} vs {m['away']}* @ {m.get('time', '?')}\n"
+                f"  {odds_str}\n"
+                f"  draw-odds-contrib: {fx if fx and 2.05 <= fx <= 6.50 else 'N/A'}"
+            )
+        notification.send_notification(
+            f"📭 *saint obi Prediction Report*\n" + "\n".join(lines)
+        )
         return []
 
     print(f"[Prematch] Analyzing {len(upcoming)} matches (combined odds: {combined_odds:.1f})...")
@@ -417,6 +432,24 @@ async def _collect_from_time_batches(page, max_hour=24):
     except:
         pass
     return all_batch
+
+def _print_matches_table(matches, label="Matches"):
+    """Print a compact table of matches with their odds."""
+    if not matches:
+        print(f"[Prematch] {label}: none")
+        return
+    print(f"[Prematch] --- {label} ---")
+    print(f"  {'HOME':<20} {'AWAY':<20} {'TIME':<6} {'1':<8} {'X':<8} {'2':<8} {'URL'}")
+    print(f"  {'-'*20} {'-'*20} {'-'*6} {'-'*8} {'-'*8} {'-'*8} {'-'*20}")
+    for m in matches:
+        f1, fx, f2 = m.get('ft_odds', (None, None, None))
+        o1 = f"{f1:.2f}" if f1 else "-"
+        ox = f"{fx:.2f}" if fx else "-"
+        o2 = f"{f2:.2f}" if f2 else "-"
+        url = m.get('url', '')
+        url_short = url.split('/sr:match:')[0].rsplit('/', 1)[-1][:25] if '/sr:match:' in url else url[:25]
+        print(f"  {m['home'][:20]:<20} {m['away'][:20]:<20} {m.get('time', '?'):<6} {o1:<8} {ox:<8} {o2:<8} {url_short}")
+    print(f"  {'-'*20} {'-'*20} {'-'*6} {'-'*8} {'-'*8} {'-'*8} {'-'*20}")
 
 async def _select_date(page, label):
     """Select a date from the date pulldown menu."""
