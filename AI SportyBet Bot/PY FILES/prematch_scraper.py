@@ -18,7 +18,8 @@ from history_scraper import get_h2h_tab_data, get_h2h_new_tab_data
 
 PREMATCH_URL = "https://www.sportybet.com/ng/m/sport/football/today?source=home&sort=0"
 PREDICTIONS_PENDING_PATH = os.path.join(profile_analyzer.CSV_DIR, 'predictions_pending.csv')
-PREDICTION_CONFIDENCE_MIN = getattr(config, 'PREDICTION_CONFIDENCE_MIN', 0.90)
+PREDICTION_CONFIDENCE_MIN = getattr(config, 'PREDICTION_CONFIDENCE_MIN', 0.40)
+PREDICTION_CONFIDENCE_MAX = getattr(config, 'PREDICTION_CONFIDENCE_MAX', 0.95)
 
 async def scrape_and_predict():
     print("\n[Prematch] Starting automated prediction run...")
@@ -260,7 +261,7 @@ async def _run_prediction_cycle(page):
                 conf = decision.get('confidence', 0)
                 print(f"  Decision: {decision['prediction']} on {decision['market']} @ {decision['odds']} (conf: {conf:.2%})")
 
-                if conf >= PREDICTION_CONFIDENCE_MIN:
+                if PREDICTION_CONFIDENCE_MIN <= conf <= PREDICTION_CONFIDENCE_MAX:
                     prediction = {
                         "home": match['home'],
                         "away": match['away'],
@@ -298,7 +299,7 @@ async def _run_prediction_cycle(page):
                     profile_analyzer.save_odds_snapshot(sd)
                     print(f"  >>> HIGH CONFIDENCE PREDICTION ({conf:.0%})")
                 else:
-                    print(f"  Confidence {conf:.0%} below threshold {PREDICTION_CONFIDENCE_MIN:.0%}")
+                    print(f"  Confidence {conf:.0%} outside range [{PREDICTION_CONFIDENCE_MIN:.0%}, {PREDICTION_CONFIDENCE_MAX:.0%}]")
             else:
                 print(f"  Skipped: {msg}")
 
