@@ -171,22 +171,16 @@ def validate_odds(ft_1, ft_x, ft_2):
     except (ValueError, TypeError):
         return {"valid": False, "reason": "Invalid odd format"}
 
-    if ft_1 == 1.44:
-        return {"valid": True, "type": "exception_1.44", "prediction": "1"}
-    if ft_1 == 1.88:
-        return {"valid": True, "type": "exception_1.88", "prediction": "X"}
-    if ft_1 == 1.99:
-        return {"valid": True, "type": "exception_1.99", "prediction": None}
+    # Mode 1: Home AND away both in 2.05-6.50 → full analysis
+    both_in_range = (2.05 <= ft_1 <= 6.50) and (2.05 <= ft_2 <= 6.50)
+    if both_in_range:
+        return {"valid": True, "type": "standard", "prediction": None}
 
-    odds_in_range = (2.00 <= ft_1 <= 6.00) or (2.00 <= ft_2 <= 6.00)
-    if not odds_in_range:
-        return {"valid": False, "reason": "Odds outside 2.00 - 6.00 range"}
+    # Mode 2: Only draw odds in range → predict X on 1X2
+    if 2.05 <= ft_x <= 6.50:
+        return {"valid": True, "type": "draw_only", "prediction": "X"}
 
-    # Allow draw odds in common football ranges
-    if ft_x < 2.05 or ft_x > 6.50:
-        return {"valid": False, "reason": f"Draw odds {ft_x} outside expected range (2.05 - 6.50)"}
-
-    return {"valid": True, "type": "standard", "prediction": None}
+    return {"valid": False, "reason": f"Odds outside valid ranges (H={ft_1}, D={ft_x}, A={ft_2})"}
 
 # ---------------------------------------------------------------------------
 # Profile persistence (winning / losing)
@@ -495,6 +489,10 @@ def analyze_and_predict(home_team, away_team, ft_odds, ht_odds, h2h_stats, odds_
     away_btts = h2h_stats.get("away_btts_pct", 50)
 
     # -- Exception odds (these bypass the scoring system) --
+    if validation["type"] == "draw_only":
+        # Draw odds match — run full analysis but force X prediction
+        pass  # falls through to standard scoring
+
     if validation["type"] == "exception_1.44":
         decision = {"prediction": "1", "market": "1X2", "odds": ft_1, "confidence": 0.95,
                     "rationale": "Special 1.44 home odd exception (Guaranteed Home Win profile)."}
@@ -577,6 +575,10 @@ def analyze_and_predict(home_team, away_team, ft_odds, ht_odds, h2h_stats, odds_
         draw_conf = ds / total
         best_conf = max(home_conf, away_conf, draw_conf)
         best_outcome = "1" if home_conf == best_conf else ("2" if away_conf == best_conf else "X")
+        # For draw_only validation, force prediction to X
+        if validation["type"] == "draw_only":
+            best_outcome = "X"
+            best_conf = draw_conf
 
         # Check losing trap
         trap_flag = False

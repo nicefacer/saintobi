@@ -16,7 +16,7 @@ import odds_pattern_analyzer
 from Login import Login_to, is_logged_in
 from history_scraper import get_h2h_tab_data, get_h2h_new_tab_data
 
-PREMATCH_URL = "https://www.sportybet.com/ng/m/sport/football?sort=0"
+PREMATCH_URL = "https://www.sportybet.com/ng/m/sport/football/today?source=home&sort=0"
 PREDICTIONS_PENDING_PATH = os.path.join(profile_analyzer.CSV_DIR, 'predictions_pending.csv')
 PREDICTION_CONFIDENCE_MIN = getattr(config, 'PREDICTION_CONFIDENCE_MIN', 0.90)
 
