@@ -108,7 +108,7 @@ async def _run_prediction_cycle(page):
     print(f"[Prematch] Total matches collected: {len(matches)}")
     _print_matches_table(matches, "ALL matches found")
 
-    # Filter to 5h window and compute combined odds
+    # Filter to 5h window and compute combined odds (only count FT-valid matches)
     upcoming = []
     combined_odds = 1.0
     for m in matches:
@@ -119,9 +119,17 @@ async def _run_prediction_cycle(page):
                 kickoff += timedelta(days=1)
             if now <= kickoff <= cutoff:
                 m['kickoff_dt'] = kickoff
+                f1, fx, f2 = m.get('ft_odds', (None, None, None))
+                if f1 and fx and f2:
+                    val = profile_analyzer.validate_odds(f1, fx, f2)
+                    m['valid'] = val["valid"]
+                    m['valid_type'] = val.get("type", "") if val["valid"] else val.get("reason", "invalid")
+                    if val["valid"]:
+                        combined_odds *= fx
+                else:
+                    m['valid'] = False
+                    m['valid_type'] = "missing odds"
                 upcoming.append(m)
-                if m['ft_odds'][1] is not None and 2.05 <= m['ft_odds'][1] <= 6.50:
-                    combined_odds *= m['ft_odds'][1]
         except:
             pass
 
@@ -139,9 +147,17 @@ async def _run_prediction_cycle(page):
                 kickoff = datetime.combine((now + timedelta(days=1)).date(), t)
                 if now <= kickoff <= cutoff:
                     m['kickoff_dt'] = kickoff
+                    f1, fx, f2 = m.get('ft_odds', (None, None, None))
+                    if f1 and fx and f2:
+                        val = profile_analyzer.validate_odds(f1, fx, f2)
+                        m['valid'] = val["valid"]
+                        m['valid_type'] = val.get("type", "") if val["valid"] else val.get("reason", "invalid")
+                        if val["valid"]:
+                            combined_odds *= fx
+                    else:
+                        m['valid'] = False
+                        m['valid_type'] = "missing odds"
                     upcoming.append(m)
-                    if m['ft_odds'][1] is not None and 2.05 <= m['ft_odds'][1] <= 6.50:
-                        combined_odds *= m['ft_odds'][1]
             except:
                 pass
         _print_matches_table(upcoming, f"After Tomorrow (combined odds: {combined_odds:.1f})")
@@ -156,10 +172,11 @@ async def _run_prediction_cycle(page):
         for m in upcoming:
             f1, fx, f2 = m.get('ft_odds', (None, None, None))
             odds_str = f"1={f1 or '-'} X={fx or '-'} 2={f2 or '-'}" if any([f1, fx, f2]) else "no odds"
+            tag = "✅ VALID" if m.get('valid') else "❌ SKIP"
             lines.append(
-                f"*{m['home']} vs {m['away']}* @ {m.get('time', '?')}\n"
+                f"{tag} *{m['home']} vs {m['away']}* @ {m.get('time', '?')}\n"
                 f"  {odds_str}\n"
-                f"  draw-odds-contrib: {fx if fx and 2.05 <= fx <= 6.50 else 'N/A'}"
+                f"  {m.get('valid_type', '?')}"
             )
         notification.send_notification(
             f"📭 *saint obi Prediction Report*\n" + "\n".join(lines)
@@ -434,22 +451,24 @@ async def _collect_from_time_batches(page, max_hour=24):
     return all_batch
 
 def _print_matches_table(matches, label="Matches"):
-    """Print a compact table of matches with their odds."""
+    """Print a compact table of matches with their odds and validity."""
     if not matches:
         print(f"[Prematch] {label}: none")
         return
     print(f"[Prematch] --- {label} ---")
-    print(f"  {'HOME':<20} {'AWAY':<20} {'TIME':<6} {'1':<8} {'X':<8} {'2':<8} {'URL'}")
-    print(f"  {'-'*20} {'-'*20} {'-'*6} {'-'*8} {'-'*8} {'-'*8} {'-'*20}")
+    print(f"  {'VALID':<7} {'HOME':<20} {'AWAY':<20} {'TIME':<6} {'1':<8} {'X':<8} {'2':<8} {'URL'}")
+    print(f"  {'-'*7} {'-'*20} {'-'*20} {'-'*6} {'-'*8} {'-'*8} {'-'*8} {'-'*20}")
     for m in matches:
         f1, fx, f2 = m.get('ft_odds', (None, None, None))
         o1 = f"{f1:.2f}" if f1 else "-"
         ox = f"{fx:.2f}" if fx else "-"
         o2 = f"{f2:.2f}" if f2 else "-"
+        valid = m.get('valid', False)
+        valid_tag = "OK" if valid else "NO"
         url = m.get('url', '')
         url_short = url.split('/sr:match:')[0].rsplit('/', 1)[-1][:25] if '/sr:match:' in url else url[:25]
-        print(f"  {m['home'][:20]:<20} {m['away'][:20]:<20} {m.get('time', '?'):<6} {o1:<8} {ox:<8} {o2:<8} {url_short}")
-    print(f"  {'-'*20} {'-'*20} {'-'*6} {'-'*8} {'-'*8} {'-'*8} {'-'*20}")
+        print(f"  {valid_tag:<7} {m['home'][:20]:<20} {m['away'][:20]:<20} {m.get('time', '?'):<6} {o1:<8} {ox:<8} {o2:<8} {url_short}")
+    print(f"  {'-'*7} {'-'*20} {'-'*20} {'-'*6} {'-'*8} {'-'*8} {'-'*8} {'-'*20}")
 
 async def _select_date(page, label):
     """Select a date from the date pulldown menu."""
