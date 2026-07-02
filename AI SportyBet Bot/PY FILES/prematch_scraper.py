@@ -423,7 +423,11 @@ async def _collect_from_time_batches(page, max_hour=24):
     """Try time=1..24 URL parameter to collect matches from every hour slot."""
     all_batch = []
     existing_urls = set()
+    empty_streak = 0
     for time_val in range(1, max_hour + 1):
+        if empty_streak >= 3:
+            print(f"[Prematch]   time={time_val}-{max_hour}: skipped (3 consecutive empty batches)")
+            break
         time_url = f"https://www.sportybet.com/ng/m/sport/football/today?source=home&time={time_val}&sort=0"
         try:
             await asyncio.wait_for(
@@ -439,6 +443,10 @@ async def _collect_from_time_batches(page, max_hour=24):
                     all_batch.append(m)
                     new_count += 1
             print(f"[Prematch]   time={time_val}: +{new_count} new matches")
+            if new_count == 0:
+                empty_streak += 1
+            else:
+                empty_streak = 0
         except Exception as e:
             print(f"[Prematch]   time={time_val}: error - {e}")
             continue
