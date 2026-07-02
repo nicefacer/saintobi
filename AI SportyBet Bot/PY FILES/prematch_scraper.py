@@ -98,6 +98,17 @@ async def _run_prediction_cycle(page):
     # Collect matches from Today (base page)
     matches = await _collect_matches(page)
 
+    # Validate ALL matches upfront so tables show correct VALID column
+    for m in matches:
+        f1, fx, f2 = m.get('ft_odds', (None, None, None))
+        if f1 and fx and f2:
+            val = profile_analyzer.validate_odds(f1, fx, f2)
+            m['valid'] = val["valid"]
+            m['valid_type'] = val.get("type", "") if val["valid"] else val.get("reason", "invalid")
+        else:
+            m['valid'] = False
+            m['valid_type'] = "missing odds"
+
     print(f"[Prematch] Total matches collected: {len(matches)}")
     _print_matches_table(matches, "ALL matches found")
 
@@ -112,17 +123,9 @@ async def _run_prediction_cycle(page):
                 kickoff += timedelta(days=1)
             if now <= kickoff <= cutoff:
                 m['kickoff_dt'] = kickoff
-                f1, fx, f2 = m.get('ft_odds', (None, None, None))
-                if f1 and fx and f2:
-                    val = profile_analyzer.validate_odds(f1, fx, f2)
-                    m['valid'] = val["valid"]
-                    m['valid_type'] = val.get("type", "") if val["valid"] else val.get("reason", "invalid")
-                    if val["valid"]:
-                        combined_odds *= fx
-                else:
-                    m['valid'] = False
-                    m['valid_type'] = "missing odds"
                 upcoming.append(m)
+                if m['valid']:
+                    combined_odds *= m['ft_odds'][1]
         except:
             pass
 
@@ -134,23 +137,25 @@ async def _run_prediction_cycle(page):
         await _select_date(page, "Tomorrow")
         await stealth.stealth_sleep(2, 4)
         tomorrow_matches = await _collect_matches(page)
+        # Validate all tomorrow matches
+        for m in tomorrow_matches:
+            f1, fx, f2 = m.get('ft_odds', (None, None, None))
+            if f1 and fx and f2:
+                val = profile_analyzer.validate_odds(f1, fx, f2)
+                m['valid'] = val["valid"]
+                m['valid_type'] = val.get("type", "") if val["valid"] else val.get("reason", "invalid")
+            else:
+                m['valid'] = False
+                m['valid_type'] = "missing odds"
         for m in tomorrow_matches:
             try:
                 t = datetime.strptime(m['time'], '%H:%M').time()
                 kickoff = datetime.combine((now + timedelta(days=1)).date(), t)
                 if now <= kickoff <= cutoff:
                     m['kickoff_dt'] = kickoff
-                    f1, fx, f2 = m.get('ft_odds', (None, None, None))
-                    if f1 and fx and f2:
-                        val = profile_analyzer.validate_odds(f1, fx, f2)
-                        m['valid'] = val["valid"]
-                        m['valid_type'] = val.get("type", "") if val["valid"] else val.get("reason", "invalid")
-                        if val["valid"]:
-                            combined_odds *= fx
-                    else:
-                        m['valid'] = False
-                        m['valid_type'] = "missing odds"
                     upcoming.append(m)
+                    if m['valid']:
+                        combined_odds *= m['ft_odds'][1]
             except:
                 pass
         _print_matches_table(upcoming, f"After Tomorrow (combined odds: {combined_odds:.1f})")
