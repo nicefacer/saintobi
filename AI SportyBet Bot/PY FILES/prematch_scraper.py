@@ -98,13 +98,6 @@ async def _run_prediction_cycle(page):
     # Collect matches from Today (base page)
     matches = await _collect_matches(page)
 
-    # Always check all time-batch pages (1-24) to find every match available
-    print(f"[Prematch] Checking time batches (1-24) to find more matches...")
-    batch_matches = await _collect_from_time_batches(page)
-    existing_urls = {m['url'] for m in matches}
-    for m in batch_matches:
-        if m['url'] not in existing_urls:
-            matches.append(m)
     print(f"[Prematch] Total matches collected: {len(matches)}")
     _print_matches_table(matches, "ALL matches found")
 
@@ -418,45 +411,6 @@ async def _collect_matches(page):
 
     print(f"[Prematch] Collected {len(result)} matches from page")
     return result
-
-async def _collect_from_time_batches(page, max_hour=24):
-    """Try time=1..24 URL parameter to collect matches from every hour slot."""
-    all_batch = []
-    existing_urls = set()
-    empty_streak = 0
-    for time_val in range(1, max_hour + 1):
-        if empty_streak >= 3:
-            print(f"[Prematch]   time={time_val}-{max_hour}: skipped (3 consecutive empty batches)")
-            break
-        time_url = f"https://www.sportybet.com/ng/m/sport/football/today?source=home&time={time_val}&sort=0"
-        try:
-            await asyncio.wait_for(
-                page.goto(time_url, timeout=20000, waitUntil='domcontentloaded'),
-                timeout=25
-            )
-            await stealth.stealth_sleep(2, 3)
-            batch = await _collect_matches(page)
-            new_count = 0
-            for m in batch:
-                if m['url'] not in existing_urls:
-                    existing_urls.add(m['url'])
-                    all_batch.append(m)
-                    new_count += 1
-            print(f"[Prematch]   time={time_val}: +{new_count} new matches")
-            if new_count == 0:
-                empty_streak += 1
-            else:
-                empty_streak = 0
-        except Exception as e:
-            print(f"[Prematch]   time={time_val}: error - {e}")
-            continue
-    # Navigate back to base URL
-    try:
-        await page.goto(PREMATCH_URL, timeout=20000, waitUntil='domcontentloaded')
-        await stealth.stealth_sleep(2, 3)
-    except:
-        pass
-    return all_batch
 
 def _print_matches_table(matches, label="Matches"):
     """Print a compact table of matches with their odds and validity."""
