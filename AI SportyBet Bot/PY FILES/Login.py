@@ -71,6 +71,17 @@ async def Login_to(page):
                     await page.goto(HOME_URL, timeout=30000, waitUntil='domcontentloaded')
                 await asyncio.sleep(4)
 
+            # Dismiss any Location Preference popup that may appear
+            await page.evaluate("""
+                () => {
+                    const closeBtn = document.querySelector('[data-op="region-close"], .m-icon-close');
+                    if (closeBtn) closeBtn.click();
+                    const nigeria = document.querySelector('[data-op="region_country-item"].active');
+                    if (nigeria) nigeria.click();
+                }
+            """)
+            await asyncio.sleep(1)
+
             # Step 1: Click login trigger button
             login_btn = await page.querySelector('.m-btn-login')
             if not login_btn:
