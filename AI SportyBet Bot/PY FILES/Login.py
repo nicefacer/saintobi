@@ -97,24 +97,29 @@ async def Login_to(page):
             # Step 2: Wait for login modal content to load (AJAX)
             await asyncio.sleep(2)
             try:
-                await page.waitForSelector('#popupLogin', timeout=5000)
-            except:
-                pass
-            # Wait for modal content to render (may be loaded via AJAX after modal opens)
-            await asyncio.sleep(3)
-            try:
-                await page.waitForSelector('input[type="tel"]', timeout=10000)
+                await page.waitForSelector('#popupLogin', timeout=8000)
             except:
                 pass
 
-            # Step 3: Fill phone
-            phone_input = await page.querySelector('input[type="tel"]')
-            if not phone_input:
-                phone_input = await page.querySelector('[data-op="login-phone"] input')
-            if not phone_input:
-                phone_input = await page.querySelector('input[placeholder*="Mobile"]')
+            # Step 3: Wait for phone input to appear (try multiple selectors)
+            phone_input = None
+            for _ in range(15):
+                await asyncio.sleep(1)
+                phone_input = await page.querySelector('input[type="tel"]')
+                if not phone_input:
+                    phone_input = await page.querySelector('[data-op="login-phone"] input')
+                if not phone_input:
+                    phone_input = await page.querySelector('input[placeholder*="Mobile"]')
+                if not phone_input:
+                    phone_input = await page.querySelector('input[placeholder*="Phone"]')
+                if not phone_input:
+                    phone_input = await page.querySelector('input[placeholder*="number"]')
+                if phone_input:
+                    break
+
             if not phone_input:
                 print("  Phone field not found")
+                await page.screenshot({'path': '/tmp/login_debug.png'})
                 await asyncio.sleep(2)
                 continue
 

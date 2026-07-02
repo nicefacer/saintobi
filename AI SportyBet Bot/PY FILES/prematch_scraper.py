@@ -37,8 +37,9 @@ async def scrape_and_predict():
 
     viewport = stealth.random_viewport()
     from pyppeteer import launch
+    from config import HEADLESS
     launch_args = {
-        'headless': False,
+        'headless': HEADLESS,
         'args': stealth.stealth_args() + [f'--window-size={viewport["width"]},{viewport["height"]}'],
         'defaultViewport': viewport,
     }
