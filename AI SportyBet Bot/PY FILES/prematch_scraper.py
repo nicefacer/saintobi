@@ -97,17 +97,18 @@ async def _run_prediction_cycle(page):
     # Collect matches from Today (base page)
     matches = await _collect_matches(page)
 
-    # If few matches on base page, try time-batch pages (time=5,6,7...)
-    if len(matches) < 10:
-        print(f"[Prematch] Only {len(matches)} matches on base page, checking time-batch pages...")
-        batch_matches = await _collect_from_time_batches(page, min_matches=15)
-        existing_urls = {m['url'] for m in matches}
-        for m in batch_matches:
-            if m['url'] not in existing_urls:
-                matches.append(m)
-        print(f"[Prematch] After time-batch check: {len(matches)} total matches")
+    # Always check all time-batch pages (1-24) to find every match available
+    print(f"[Prematch] Checking time batches (1-24) to find more matches...")
+    batch_matches = await _collect_from_time_batches(page)
+    existing_urls = {m['url'] for m in matches}
+    for m in batch_matches:
+        if m['url'] not in existing_urls:
+            matches.append(m)
+    print(f"[Prematch] Total matches collected: {len(matches)}")
 
+    # Filter to 5h window and compute combined odds
     upcoming = []
+    combined_odds = 1.0
     for m in matches:
         try:
             t = datetime.strptime(m['time'], '%H:%M').time()
@@ -117,11 +118,14 @@ async def _run_prediction_cycle(page):
             if now <= kickoff <= cutoff:
                 m['kickoff_dt'] = kickoff
                 upcoming.append(m)
+                if m['ft_odds'][1] is not None and 2.05 <= m['ft_odds'][1] <= 6.50:
+                    combined_odds *= m['ft_odds'][1]
         except:
             pass
 
-    if not upcoming:
-        print("[Prematch] No matches in 5h window on Today. Trying Tomorrow...")
+    # Check combined odds threshold (target: 200+)
+    if combined_odds < 200:
+        print(f"[Prematch] Today insufficient (combined odds: {combined_odds:.1f} < 200). Trying Tomorrow...")
         await _select_date(page, "Tomorrow")
         await stealth.stealth_sleep(2, 4)
         tomorrow_matches = await _collect_matches(page)
@@ -132,15 +136,21 @@ async def _run_prediction_cycle(page):
                 if now <= kickoff <= cutoff:
                     m['kickoff_dt'] = kickoff
                     upcoming.append(m)
+                    if m['ft_odds'][1] is not None and 2.05 <= m['ft_odds'][1] <= 6.50:
+                        combined_odds *= m['ft_odds'][1]
             except:
                 pass
-        print(f"[Prematch] After Tomorrow: {len(upcoming)} matches")
+        print(f"[Prematch] After Tomorrow: {len(upcoming)} matches, combined odds: {combined_odds:.1f}")
 
-    if not upcoming:
-        print("[Prematch] No upcoming matches found in 5h window.")
+    if not upcoming or combined_odds < 200:
+        msg = f"No high-confidence predictions this cycle"
+        if upcoming:
+            msg += f" (combined odds {combined_odds:.1f} < 200)"
+        print(f"\n[Prematch] {msg}")
+        notification.send_notification(f"📭 *saint obi Prediction Report*\n{msg}")
         return []
 
-    print(f"[Prematch] Analyzing {len(upcoming)} matches...")
+    print(f"[Prematch] Analyzing {len(upcoming)} matches (combined odds: {combined_odds:.1f})...")
 
     predictions = []
     for match in upcoming[:15]:
@@ -376,11 +386,11 @@ async def _collect_matches(page):
     print(f"[Prematch] Collected {len(result)} matches from page")
     return result
 
-async def _collect_from_time_batches(page, min_matches=10, max_batches=20):
-    """Try time=N URL parameter to collect matches from different time windows."""
+async def _collect_from_time_batches(page, max_hour=24):
+    """Try time=1..24 URL parameter to collect matches from every hour slot."""
     all_batch = []
     existing_urls = set()
-    for time_val in range(5, 5 + max_batches):
+    for time_val in range(1, max_hour + 1):
         time_url = f"https://www.sportybet.com/ng/m/sport/football/today?source=home&time={time_val}&sort=0"
         try:
             await asyncio.wait_for(
@@ -396,8 +406,6 @@ async def _collect_from_time_batches(page, min_matches=10, max_batches=20):
                     all_batch.append(m)
                     new_count += 1
             print(f"[Prematch]   time={time_val}: +{new_count} new matches")
-            if len(all_batch) >= min_matches:
-                break
         except Exception as e:
             print(f"[Prematch]   time={time_val}: error - {e}")
             continue
