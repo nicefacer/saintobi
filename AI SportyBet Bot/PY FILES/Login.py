@@ -136,7 +136,6 @@ async def Login_to(page):
 
             await phone_input.click()
             await asyncio.sleep(0.3)
-            # Clear field
             await page.evaluate("(el) => { el.value = ''; }", phone_input)
             await asyncio.sleep(0.2)
             await phone_input.type(str(conf_phone), delay=50)
@@ -162,33 +161,34 @@ async def Login_to(page):
             print("  Password entered")
             await asyncio.sleep(0.5)
 
-            # Step 5: Click submit — wait for button to be enabled
-            await asyncio.sleep(1)
-            submit_btn = await page.querySelector('[data-op="login-btn"]')
-            if not submit_btn:
-                submit_btn = await page.querySelector('button.login-btn')
-            if not submit_btn:
-                submit_btn = await page.querySelector('button:has-text("Login")')
-
-            if submit_btn:
-                # Check if disabled
-                disabled = await page.evaluate("(el) => el.disabled || el.classList.contains('is-disabled')", submit_btn)
-                if disabled:
-                    print("  Login button disabled, waiting...")
-                    await asyncio.sleep(2)
-                await submit_btn.click()
-                await asyncio.sleep(0.3)
-                await submit_btn.click()
+            # Step 5: Click submit — use JS evaluate to avoid stale DOM refs
+            await asyncio.sleep(2)
+            submitted = await page.evaluate("""
+                () => {
+                    const btn = document.querySelector('[data-op="login-btn"]') || document.querySelector('button.login-btn');
+                    if (btn && !btn.disabled && btn.offsetParent !== null) {
+                        btn.scrollIntoView({block:'center'});
+                        btn.click();
+                        return true;
+                    }
+                    return false;
+                }
+            """)
+            if submitted:
                 print("  Submitted login")
             else:
-                # JS fallback
+                print("  Login button not ready, retrying after wait...")
+                await asyncio.sleep(2)
                 await page.evaluate("""
                     () => {
                         const btn = document.querySelector('[data-op="login-btn"]') || document.querySelector('button.login-btn');
-                        if (btn) btn.click();
+                        if (btn) {
+                            btn.scrollIntoView({block:'center'});
+                            btn.click();
+                        }
                     }
                 """)
-                print("  Submitted login (JS fallback)")
+                print("  Submitted login (retry)")
 
             # Step 6: Wait and verify
             await asyncio.sleep(6)
