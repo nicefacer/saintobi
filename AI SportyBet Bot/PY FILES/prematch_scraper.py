@@ -160,27 +160,6 @@ async def _run_prediction_cycle(page):
                 pass
         _print_matches_table(upcoming, f"After Tomorrow (combined odds: {combined_odds:.1f})")
 
-    if not upcoming or combined_odds < 200:
-        body = f"No high-confidence predictions this cycle"
-        if upcoming:
-            body += f" (combined odds {combined_odds:.1f} < 200)"
-        print(f"\n[Prematch] {body}")
-        # Send match evidence to Telegram
-        lines = [body, ""]
-        for m in upcoming:
-            f1, fx, f2 = m.get('ft_odds', (None, None, None))
-            odds_str = f"1={f1 or '-'} X={fx or '-'} 2={f2 or '-'}" if any([f1, fx, f2]) else "no odds"
-            tag = "✅ VALID" if m.get('valid') else "❌ SKIP"
-            lines.append(
-                f"{tag} *{m['home']} vs {m['away']}* @ {m.get('time', '?')}\n"
-                f"  {odds_str}\n"
-                f"  {m.get('valid_type', '?')}"
-            )
-        notification.send_notification(
-            f"📭 *saint obi Prediction Report*\n" + "\n".join(lines)
-        )
-        return []
-
     print(f"[Prematch] Analyzing {len(upcoming)} matches (combined odds: {combined_odds:.1f})...")
 
     predictions = []
@@ -304,19 +283,47 @@ async def _run_prediction_cycle(page):
         _send_predictions_telegram(predictions)
         print(f"\n[Prematch] {len(predictions)} high-confidence predictions sent to Telegram")
     else:
-        msg = "No high-confidence predictions this cycle"
-        print(f"\n[Prematch] {msg}")
-        notification.send_notification(f"📭 *saint obi Prediction Report*\n{msg}")
+        # Show all qualified matches with their analysis results
+        qualified = [m for m in upcoming if m.get('valid')]
+        lines = ["saint obi Report", "", "Matches:"]
+        for m in qualified:
+            f1, fx, f2 = m.get('ft_odds', (None, None, None))
+            lines.append(f"  {m['home']} vs {m['away']}")
+            lines.append(f"  Time: {m.get('time', '?')}")
+            for market in ["FT 1X2", "HT 1X2"]:
+                lines.append(f"  Market: {market}")
+                mk = market.replace(" ", "_")
+                pred = m.get(f'_{mk}_pred')
+                conf = m.get(f'_{mk}_conf')
+                reason = m.get(f'_{mk}_reason')
+                if pred and conf is not None:
+                    lines.append(f"  Prediction: {pred} @ {m.get(f'_{mk}_odds', '?')}")
+                    lines.append(f"  Confidence: {conf:.0%}")
+                    lines.append(f"  Reason: {reason}")
+                else:
+                    res = m.get(f'_{mk}_result', 'No analysis')
+                    lines.append(f"  Result: {res}")
+            lines.append(f"  Combined: {combined_odds:.1f}")
+            lines.append("")
+        notification.send_notification(
+            f"📭 *saint obi Report*\n" + "\n".join(lines)
+        )
 
     return predictions
 
 def _save_prediction_if_confident(predictions, match, decision, msg, market_label):
     """Save prediction if confidence is in range; print status either way."""
+    mk = market_label.replace(" ", "_")
     if not decision:
         print(f"  [{market_label}] Skipped: {msg}")
+        match[f'_{mk}_result'] = f"Skipped: {msg}"
         return
     conf = decision.get('confidence', 0)
     print(f"  [{market_label}] Decision: {decision['prediction']} @ {decision['odds']} (conf: {conf:.2%})")
+    match[f'_{mk}_pred'] = decision['prediction']
+    match[f'_{mk}_odds'] = decision['odds']
+    match[f'_{mk}_conf'] = conf
+    match[f'_{mk}_reason'] = decision.get('rationale', msg)
     if not (PREDICTION_CONFIDENCE_MIN <= conf <= PREDICTION_CONFIDENCE_MAX):
         print(f"  Confidence {conf:.0%} outside range [{PREDICTION_CONFIDENCE_MIN:.0%}, {PREDICTION_CONFIDENCE_MAX:.0%}]")
         return
@@ -417,24 +424,23 @@ async def _collect_matches(page):
     return result
 
 def _print_matches_table(matches, label="Matches"):
-    """Print a compact table of matches with their odds and validity."""
+    """Print clean table of matches with their odds."""
     if not matches:
         print(f"[Prematch] {label}: none")
         return
-    print(f"[Prematch] --- {label} ---")
-    print(f"  {'VALID':<7} {'HOME':<20} {'AWAY':<20} {'TIME':<6} {'1':<8} {'X':<8} {'2':<8} {'URL'}")
-    print(f"  {'-'*7} {'-'*20} {'-'*20} {'-'*6} {'-'*8} {'-'*8} {'-'*8} {'-'*20}")
-    for m in matches:
-        f1, fx, f2 = m.get('ft_odds', (None, None, None))
-        o1 = f"{f1:.2f}" if f1 else "-"
-        ox = f"{fx:.2f}" if fx else "-"
-        o2 = f"{f2:.2f}" if f2 else "-"
-        valid = m.get('valid', False)
-        valid_tag = "OK" if valid else "NO"
-        url = m.get('url', '')
-        url_short = url.split('/sr:match:')[0].rsplit('/', 1)[-1][:25] if '/sr:match:' in url else url[:25]
-        print(f"  {valid_tag:<7} {m['home'][:20]:<20} {m['away'][:20]:<20} {m.get('time', '?'):<6} {o1:<8} {ox:<8} {o2:<8} {url_short}")
-    print(f"  {'-'*7} {'-'*20} {'-'*20} {'-'*6} {'-'*8} {'-'*8} {'-'*8} {'-'*20}")
+    qualified = [m for m in matches if m.get('valid')]
+    print(f"[Prematch] --- {label} ({len(qualified)} qualified / {len(matches)} total) ---")
+    if qualified:
+        print(f"  {'HOME':<22} {'AWAY':<22} {'TIME':<6} {'1':<8} {'X':<8} {'2':<8} {'TYPE'}")
+        print(f"  {'-'*22} {'-'*22} {'-'*6} {'-'*8} {'-'*8} {'-'*8} {'-'*15}")
+        for m in qualified:
+            f1, fx, f2 = m.get('ft_odds', (None, None, None))
+            o1 = f"{f1:.2f}" if f1 else "-"
+            ox = f"{fx:.2f}" if fx else "-"
+            o2 = f"{f2:.2f}" if f2 else "-"
+            vtype = m.get('valid_type', '?')[:15]
+            print(f"  {m['home'][:22]:<22} {m['away'][:22]:<22} {m.get('time', '?'):<6} {o1:<8} {ox:<8} {o2:<8} {vtype}")
+        print(f"  {'-'*22} {'-'*22} {'-'*6} {'-'*8} {'-'*8} {'-'*8} {'-'*15}")
 
 async def _select_date(page, label):
     """Select a date from the date pulldown menu."""
