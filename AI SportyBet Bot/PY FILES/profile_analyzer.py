@@ -174,6 +174,14 @@ def validate_odds(ft_1, ft_x, ft_2):
     except (ValueError, TypeError):
         return {"valid": False, "reason": "Invalid odd format"}
 
+    # Exception odds: specific home-odd values that bypass standard range checks
+    if abs(ft_1 - 1.44) <= 0.02:
+        return {"valid": True, "type": "exception_1.44", "prediction": "1"}
+    if abs(ft_1 - 1.88) <= 0.02:
+        return {"valid": True, "type": "exception_1.88", "prediction": "X"}
+    if abs(ft_1 - 1.99) <= 0.02:
+        return {"valid": True, "type": "exception_1.99", "prediction": None}
+
     # Home and away must be in 2.05-6.50
     if not (2.05 <= ft_1 <= 6.50 and 2.05 <= ft_2 <= 6.50):
         return {"valid": False, "reason": f"Home/away outside 2.05-6.50 (H={ft_1}, A={ft_2})"}
