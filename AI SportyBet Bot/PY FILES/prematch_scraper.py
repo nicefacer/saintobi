@@ -232,7 +232,7 @@ async def _run_prediction_cycle(page):
                 print(f"  [Stats] timed out, using defaults")
                 h2h_stats = {}
 
-            if not ft_odds or ft_odds[0] is None:
+            if (not ft_odds or ft_odds[0] is None) and (not ht_odds or ht_odds[0] is None):
                 print(f"  No odds found, skipping")
                 await _safe_go_back(page)
                 continue
@@ -242,6 +242,30 @@ async def _run_prediction_cycle(page):
             match['h2h'] = h2h_stats
             match['url'] = match_url
 
+            # Determine which market to analyze: FT or HT
+            ft_valid = False
+            ht_valid = False
+            if ft_odds and ft_odds[0] is not None:
+                ft_val = profile_analyzer.validate_odds(ft_odds[0], ft_odds[1], ft_odds[2])
+                ft_valid = ft_val["valid"]
+            if ht_odds and ht_odds[0] is not None:
+                ht_valid = profile_analyzer.validate_ht_odds(ht_odds[0], ht_odds[2])
+
+            primary_odds = None
+            market_label = ""
+            if ft_valid:
+                primary_odds = ft_odds
+                market_label = "FT 1X2"
+            elif ht_valid:
+                primary_odds = ht_odds
+                market_label = "HT 1X2"
+            else:
+                print(f"  Neither FT nor HT odds qualify")
+                await _safe_go_back(page)
+                continue
+
+            print(f"  Analyzing {market_label}: H={primary_odds[0]} X={primary_odds[1]} A={primary_odds[2]}")
+
             # Track initial odds for movement analysis
             try:
                 odds_pattern_analyzer.track_odds_movement(match_url, ft_odds, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
@@ -250,7 +274,7 @@ async def _run_prediction_cycle(page):
 
             # Analyze SportyBet's odds placement logic
             try:
-                odds_analysis = odds_pattern_analyzer.analyze_odds_placement_logic(h2h_stats, ft_odds)
+                odds_analysis = odds_pattern_analyzer.analyze_odds_placement_logic(h2h_stats, primary_odds)
                 print(f"  Odds Logic: {odds_analysis['overall_odds_logic']}")
                 print(f"    Home: {odds_analysis['home_odds_reason']}")
                 print(f"    Away: {odds_analysis['away_odds_reason']}")
@@ -259,14 +283,13 @@ async def _run_prediction_cycle(page):
                 odds_analysis = None
 
             decision, msg = profile_analyzer.analyze_and_predict(
-                match['home'], match['away'], ft_odds, ht_odds, h2h_stats, odds_analysis
+                match['home'], match['away'], primary_odds, ht_odds, h2h_stats, odds_analysis
             )
 
             # If no decision from standard analysis, try odds pattern matching
             if not decision:
-                similar_patterns = odds_pattern_analyzer.find_similar_odds_patterns(ft_odds, h2h_stats)
+                similar_patterns = odds_pattern_analyzer.find_similar_odds_patterns(primary_odds, h2h_stats)
                 if similar_patterns:
-                    # Analyze similar patterns to make prediction
                     home_wins = sum(1 for p in similar_patterns if p['actual_result'] == '1')
                     draws = sum(1 for p in similar_patterns if p['actual_result'] == 'X')
                     away_wins = sum(1 for p in similar_patterns if p['actual_result'] == '2')
@@ -276,11 +299,12 @@ async def _run_prediction_cycle(page):
                         best_outcome = '1' if home_wins >= draws and home_wins >= away_wins else ('X' if draws >= away_wins else '2')
                         confidence = max(home_wins, draws, away_wins) / total
 
-                        if confidence >= 0.60:  # 60% confidence threshold for pattern-based
-                            pred_odds = ft_1 if best_outcome == '1' else (ft_x if best_outcome == 'X' else ft_2)
+                        if confidence >= 0.60:
+                            po = primary_odds
+                            pred_odds = po[0] if best_outcome == '1' else (po[1] if best_outcome == 'X' else po[2])
                             decision = {
                                 "prediction": best_outcome,
-                                "market": "1X2",
+                                "market": market_label,
                                 "odds": pred_odds,
                                 "confidence": confidence,
                                 "rationale": f"Pattern-based: {best_outcome} ({confidence*100:.0f}%) from {total} similar matches"
@@ -298,7 +322,7 @@ async def _run_prediction_cycle(page):
                         "time": match['time'],
                         "kickoff_dt": match['kickoff_dt'],
                         "prediction": decision['prediction'],
-                        "market": decision['market'],
+                        "market": market_label,
                         "odds": decision['odds'],
                         "confidence": conf,
                         "rationale": decision.get('rationale', ''),
