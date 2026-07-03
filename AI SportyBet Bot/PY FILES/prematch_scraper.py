@@ -283,31 +283,34 @@ async def _run_prediction_cycle(page):
         _send_predictions_telegram(predictions)
         print(f"\n[Prematch] {len(predictions)} high-confidence predictions sent to Telegram")
     else:
-        # Show all qualified matches with their analysis results
         qualified = [m for m in upcoming if m.get('valid')]
-        lines = ["saint obi Report", "", "Matches:"]
         for m in qualified:
             f1, fx, f2 = m.get('ft_odds', (None, None, None))
-            lines.append(f"  {m['home']} vs {m['away']}")
-            lines.append(f"  Time: {m.get('time', '?')}")
             for market in ["FT 1X2", "HT 1X2"]:
-                lines.append(f"  Market: {market}")
                 mk = market.replace(" ", "_")
                 pred = m.get(f'_{mk}_pred')
                 conf = m.get(f'_{mk}_conf')
                 reason = m.get(f'_{mk}_reason')
+                odds_val = m.get(f'_{mk}_odds')
+                lines = [
+                    f"saint obi Report",
+                    f"{m['home']} vs {m['away']}",
+                    f"time: {m.get('time', '?')}",
+                    f"market in focus: {market}",
+                ]
                 if pred and conf is not None:
-                    lines.append(f"  Prediction: {pred} @ {m.get(f'_{mk}_odds', '?')}")
-                    lines.append(f"  Confidence: {conf:.0%}")
-                    lines.append(f"  Reason: {reason}")
+                    lines.append(f"prediction: {pred} @ {odds_val}")
+                    lines.append(f"prediction confidence: {conf:.0%}")
+                    lines.append(f"reason for choice of prediction: {reason}")
                 else:
                     res = m.get(f'_{mk}_result', 'No analysis')
-                    lines.append(f"  Result: {res}")
-            lines.append(f"  Combined: {combined_odds:.1f}")
-            lines.append("")
-        notification.send_notification(
-            f"📭 *saint obi Report*\n" + "\n".join(lines)
-        )
+                    lines.append(f"prediction: {res}")
+                    lines.append(f"prediction confidence: -")
+                    lines.append(f"reason for choice of prediction: -")
+                lines.append(f"estimated total score: {combined_odds:.1f}")
+                notification.send_notification(
+                    f"📭\n" + "\n".join(lines)
+                )
 
     return predictions
 
@@ -699,20 +702,21 @@ def _save_pending_predictions(predictions):
 
 def _send_predictions_telegram(predictions):
     """Send all predictions in a single Telegram message."""
-    lines = []
-    for i, p in enumerate(predictions, 1):
+    for p in predictions:
         kick_str = p['kickoff_dt'].strftime('%a %d %b %H:%M')
-        lines.append(
-            f"{i}. *{p['home']} vs {p['away']}*\n"
-            f"   🎯 {p['prediction']} on {p['market']} @ {p['odds']} | {p['confidence']:.0%} conf\n"
-            f"   🕐 {kick_str}\n"
-            f"   {p['rationale']}"
+        ft = p.get('ft_odds', (None, None, None))
+        draw_odd = f"{ft[1]:.2f}" if ft and len(ft) > 1 and ft[1] else "-"
+        lines = [
+            "saint obi Report",
+            f"{p['home']} vs {p['away']}",
+            f"time: {kick_str}",
+            f"market in focus: {p['market']}",
+            f"prediction: {p['prediction']} @ {p['odds']}",
+            f"prediction confidence: {p['confidence']:.0%}",
+            f"reason for choice of prediction: {p['rationale']}",
+            f"estimated total score: {draw_odd}",
+        ]
+        notification.send_notification(
+            f"📭\n" + "\n".join(lines)
         )
-
-    message = (
-        f"🔵 *saint obi Predictions ({len(predictions)})* 🔵\n\n"
-        + "\n".join(lines) +
-        f"\n\nAdvance: only adult, realtime current market."
-    )
-    notification.send_notification(message)
     print(f"  Sent Telegram batch: {len(predictions)} predictions")
