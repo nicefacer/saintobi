@@ -24,9 +24,16 @@ def send_telegram_message(message: str) -> bool:
 
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     try:
+        # Try markdown first
         response = requests.post(url, json={'chat_id': chat_id, 'text': message, 'parse_mode': 'Markdown'}, timeout=15)
         if response.status_code == 200:
             print(f"[Telegram] Message successfully sent to chat {chat_id}")
+            return True
+        # If markdown fails, retry as plain text
+        print(f"[Telegram] Markdown failed, retrying as plain text...")
+        response = requests.post(url, json={'chat_id': chat_id, 'text': message}, timeout=15)
+        if response.status_code == 200:
+            print(f"[Telegram] Message sent as plain text to chat {chat_id}")
             return True
         else:
             print(f"[Telegram Error] API returned status {response.status_code}: {response.text}")
