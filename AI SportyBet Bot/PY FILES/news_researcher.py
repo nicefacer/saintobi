@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from bs4 import BeautifulSoup
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+import config
 import profile_analyzer
 import notification
 import learning_engine
@@ -65,7 +66,7 @@ async def _settle_predictions(df, due_indices):
 
     viewport = stealth.random_viewport()
     launch_args = {
-        'headless': False,
+        'headless': config.HEADLESS,
         'args': stealth.stealth_args() + [f'--window-size={viewport["width"]},{viewport["height"]}'],
         'defaultViewport': viewport,
     }
