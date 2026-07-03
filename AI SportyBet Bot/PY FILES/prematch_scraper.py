@@ -249,12 +249,13 @@ async def _run_prediction_cycle(page):
                 try:
                     odds_analysis = odds_pattern_analyzer.analyze_odds_placement_logic(h2h_stats, ft_odds)
                     print(f"  Odds Logic: {odds_analysis['overall_odds_logic']}")
+                    match['_FT_1X2_odds_logic'] = odds_analysis['overall_odds_logic']
                 except:
                     odds_analysis = None
                 ft_decision, ft_msg = profile_analyzer.analyze_and_predict(
                     match['home'], match['away'], ft_odds, ht_odds, h2h_stats, odds_analysis
                 )
-                _save_prediction_if_confident(predictions, match, ft_decision, ft_msg, "FT 1X2")
+                _save_prediction_if_confident(predictions, match, ft_decision, ft_msg, "FT 1X2", ft_odds, h2h_stats)
             else:
                 print(f"  [FT] Skipped (odds outside range)")
 
@@ -264,12 +265,13 @@ async def _run_prediction_cycle(page):
                 try:
                     odds_analysis = odds_pattern_analyzer.analyze_odds_placement_logic(h2h_stats, ht_odds)
                     print(f"  Odds Logic: {odds_analysis['overall_odds_logic']}")
+                    match['_HT_1X2_odds_logic'] = odds_analysis['overall_odds_logic']
                 except:
                     odds_analysis = None
                 ht_decision, ht_msg = profile_analyzer.analyze_and_predict(
                     match['home'], match['away'], ht_odds, ht_odds, h2h_stats, odds_analysis
                 )
-                _save_prediction_if_confident(predictions, match, ht_decision, ht_msg, "HT 1X2")
+                _save_prediction_if_confident(predictions, match, ht_decision, ht_msg, "HT 1X2", ht_odds, h2h_stats)
 
             await _safe_go_back(page)
 
@@ -288,28 +290,34 @@ async def _run_prediction_cycle(page):
             blocks = []
             for m in qualified:
                 kick_str = m.get('kickoff_dt').strftime('%a %d %b %H:%M') if m.get('kickoff_dt') else m.get('time', '?')
-                f1, fx, f2 = m.get('ft_odds', (None, None, None))
                 for market in ["FT 1X2", "HT 1X2"]:
                     mk = market.replace(" ", "_")
                     pred = m.get(f'_{mk}_pred')
                     conf = m.get(f'_{mk}_conf')
                     reason = m.get(f'_{mk}_reason')
                     odds_val = m.get(f'_{mk}_odds')
+                    mkt_odds = m.get(f'_{mk}_mkt_odds') or m.get('ft_odds', ())
+                    odds_str = f"1={mkt_odds[0]} X={mkt_odds[1]} 2={mkt_odds[2]}" if mkt_odds and len(mkt_odds) >= 3 else ""
+                    draw_odd = f"{mkt_odds[1]:.2f}" if mkt_odds and len(mkt_odds) > 1 and mkt_odds[1] else "-"
+                    odds_logic = m.get(f'_{mk}_odds_logic', '')
+                    h2h_stats = m.get(f'_{mk}_h2h') or m.get('h2h', {})
+                    human_reason = _build_human_reason(pred or '?', odds_logic, h2h_stats, mkt_odds) if pred else (reason or 'No analysis')
                     lines = [
                         f"{m['home']} vs {m['away']}",
-                        f"time: {kick_str}",
+                        f"Market Odds: {odds_str}",
+                        f"Date And Time: {kick_str}",
                         f"market in focus: {market}",
                     ]
                     if pred and conf is not None:
                         lines.append(f"prediction: {pred} @ {odds_val}")
                         lines.append(f"prediction confidence: {conf:.0%}")
-                        lines.append(f"reason for choice of prediction: {reason}")
+                        lines.append(f"reason for  prediction: {human_reason}")
                     else:
                         res = m.get(f'_{mk}_result', 'No analysis')
                         lines.append(f"prediction: {res}")
                         lines.append(f"prediction confidence: -")
-                        lines.append(f"reason for choice of prediction: -")
-                    lines.append(f"estimated total score: {combined_odds:.1f}")
+                        lines.append(f"reason for  prediction: -")
+                    lines.append(f"estimated total score: {draw_odd}")
                     blocks.append("\n".join(lines))
             notification.send_notification(
                 "📭 saint obi Report\n\n" + "\n\n".join(blocks)
@@ -317,7 +325,7 @@ async def _run_prediction_cycle(page):
 
     return predictions
 
-def _save_prediction_if_confident(predictions, match, decision, msg, market_label):
+def _save_prediction_if_confident(predictions, match, decision, msg, market_label, mkt_odds=None, h2h_stats=None):
     """Save prediction if confidence is in range; print status either way."""
     mk = market_label.replace(" ", "_")
     if not decision:
@@ -330,6 +338,8 @@ def _save_prediction_if_confident(predictions, match, decision, msg, market_labe
     match[f'_{mk}_odds'] = decision['odds']
     match[f'_{mk}_conf'] = conf
     match[f'_{mk}_reason'] = decision.get('rationale', msg)
+    match[f'_{mk}_h2h'] = h2h_stats
+    match[f'_{mk}_mkt_odds'] = mkt_odds or match.get('ft_odds', ())
     if not (PREDICTION_CONFIDENCE_MIN <= conf <= PREDICTION_CONFIDENCE_MAX):
         print(f"  Confidence {conf:.0%} outside range [{PREDICTION_CONFIDENCE_MIN:.0%}, {PREDICTION_CONFIDENCE_MAX:.0%}]")
         return
@@ -342,7 +352,10 @@ def _save_prediction_if_confident(predictions, match, decision, msg, market_labe
         "odds": decision['odds'], "confidence": conf,
         "rationale": decision.get('rationale', ''),
         "ft_odds": ft_odds, "ht_odds": ht_odds,
-        "h2h": match.get('h2h', {}), "url": match.get('url', '')
+        "h2h": match.get('h2h', {}), "url": match.get('url', ''),
+        "mkt_odds": match.get(f'_{mk}_mkt_odds', ft_odds),
+        "h2h_stats": h2h_stats,
+        "odds_logic": match.get(f'_{mk}_odds_logic', ''),
     }
     predictions.append(prediction)
     profile_analyzer.save_h2h_snapshot(
@@ -703,20 +716,67 @@ def _save_pending_predictions(predictions):
         df_new.to_csv(PREDICTIONS_PENDING_PATH, index=False)
     print(f"[Prematch] Saved {len(predictions)} pending predictions to CSV")
 
+def _build_human_reason(prediction_label, odds_logic, h2h, mkt_odds):
+    h = h2h or {}
+    meetings = h.get('total_meetings', 0)
+    home_wins = h.get('home_wins', 0)
+    away_wins = h.get('away_wins', 0)
+    draws = h.get('draws', 0)
+    h_form = h.get('home_form_last5', '')
+    a_form = h.get('away_form_last5', '')
+    h_pos = h.get('home_league_pos', '')
+    a_pos = h.get('away_league_pos', '')
+    home_win_pct = (home_wins / meetings * 100) if meetings > 0 else 0
+    away_win_pct = (away_wins / meetings * 100) if meetings > 0 else 0
+    draw_pct = (draws / meetings * 100) if meetings > 0 else 0
+
+    parts = []
+    if odds_logic:
+        parts.append(f"Odds suggest {odds_logic}")
+
+    if meetings > 0:
+        if home_win_pct > 50:
+            parts.append(f"home has won {home_win_pct:.0f}% of {meetings} meetings")
+        elif away_win_pct > 50:
+            parts.append(f"away has won {away_win_pct:.0f}% of {meetings} meetings")
+        elif draw_pct > 40:
+            parts.append(f"{draw_pct:.0f}% of {meetings} meetings ended draw")
+
+    if h_form:
+        parts.append(f"home form: {h_form}")
+    if a_form:
+        parts.append(f"away form: {a_form}")
+    if h_pos:
+        parts.append(f"home pos: {h_pos}")
+    if a_pos:
+        parts.append(f"away pos: {a_pos}")
+
+    pred_map = {"1": "home", "X": "draw", "2": "away"}
+    pred_name = pred_map.get(prediction_label, prediction_label)
+    parts.append(f"i go for {pred_name}")
+
+    return ", ".join(parts) if parts else f"prediction based on analysis"
+
 def _send_predictions_telegram(predictions):
     """Send all predictions in a single Telegram message."""
     blocks = []
     for p in predictions:
         kick_str = p['kickoff_dt'].strftime('%a %d %b %H:%M') if p.get('kickoff_dt') else p.get('time', '?')
-        ft = p.get('ft_odds', (None, None, None))
-        draw_odd = f"{ft[1]:.2f}" if ft and len(ft) > 1 and ft[1] else "-"
+        mkt = p.get('mkt_odds') or p.get('ft_odds', ())
+        odds_str = f"1={mkt[0]} X={mkt[1]} 2={mkt[2]}" if mkt and len(mkt) >= 3 else ""
+        draw_odd = f"{mkt[1]:.2f}" if mkt and len(mkt) > 1 and mkt[1] else "-"
+        reason = _build_human_reason(
+            p['prediction'], p.get('odds_logic', ''),
+            p.get('h2h_stats') or p.get('h2h', {}), p.get('mkt_odds', [])
+        )
         blocks.append("\n".join([
             f"{p['home']} vs {p['away']}",
-            f"time: {kick_str}",
+            f"Market Odds: {odds_str}",
+            f"Date And Time: {kick_str}",
             f"market in focus: {p['market']}",
             f"prediction: {p['prediction']} @ {p['odds']}",
             f"prediction confidence: {p['confidence']:.0%}",
-            f"reason for choice of prediction: {p['rationale']}",
+            f"reason for  prediction: {reason}",
             f"estimated total score: {draw_odd}",
         ]))
     notification.send_notification(
