@@ -242,120 +242,55 @@ async def _run_prediction_cycle(page):
             match['h2h'] = h2h_stats
             match['url'] = match_url
 
-            # Determine which market to analyze: FT or HT
+            # Validate FT odds
             ft_valid = False
-            ht_valid = False
             if ft_odds and ft_odds[0] is not None:
                 ft_val = profile_analyzer.validate_odds(ft_odds[0], ft_odds[1], ft_odds[2])
                 ft_valid = ft_val["valid"]
+
+            # Validate HT odds (both sides in 2.05-6.50)
+            ht_valid = False
             if ht_odds and ht_odds[0] is not None:
                 ht_valid = profile_analyzer.validate_ht_odds(ht_odds[0], ht_odds[2])
 
-            primary_odds = None
-            market_label = ""
-            if ft_valid:
-                primary_odds = ft_odds
-                market_label = "FT 1X2"
-            elif ht_valid:
-                primary_odds = ht_odds
-                market_label = "HT 1X2"
-            else:
+            if not ft_valid and not ht_valid:
                 print(f"  Neither FT nor HT odds qualify")
                 await _safe_go_back(page)
                 continue
 
-            print(f"  Analyzing {market_label}: H={primary_odds[0]} X={primary_odds[1]} A={primary_odds[2]}")
-
             # Track initial odds for movement analysis
             try:
                 odds_pattern_analyzer.track_odds_movement(match_url, ft_odds, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-            except Exception as e:
-                print(f"  Error tracking odds movement: {e}")
+            except:
+                pass
 
-            # Analyze SportyBet's odds placement logic
-            try:
-                odds_analysis = odds_pattern_analyzer.analyze_odds_placement_logic(h2h_stats, primary_odds)
-                print(f"  Odds Logic: {odds_analysis['overall_odds_logic']}")
-                print(f"    Home: {odds_analysis['home_odds_reason']}")
-                print(f"    Away: {odds_analysis['away_odds_reason']}")
-            except Exception as e:
-                print(f"  Error analyzing odds placement: {e}")
-                odds_analysis = None
-
-            decision, msg = profile_analyzer.analyze_and_predict(
-                match['home'], match['away'], primary_odds, ht_odds, h2h_stats, odds_analysis
-            )
-
-            # If no decision from standard analysis, try odds pattern matching
-            if not decision:
-                similar_patterns = odds_pattern_analyzer.find_similar_odds_patterns(primary_odds, h2h_stats)
-                if similar_patterns:
-                    home_wins = sum(1 for p in similar_patterns if p['actual_result'] == '1')
-                    draws = sum(1 for p in similar_patterns if p['actual_result'] == 'X')
-                    away_wins = sum(1 for p in similar_patterns if p['actual_result'] == '2')
-                    total = len(similar_patterns)
-
-                    if total >= 2:
-                        best_outcome = '1' if home_wins >= draws and home_wins >= away_wins else ('X' if draws >= away_wins else '2')
-                        confidence = max(home_wins, draws, away_wins) / total
-
-                        if confidence >= 0.60:
-                            po = primary_odds
-                            pred_odds = po[0] if best_outcome == '1' else (po[1] if best_outcome == 'X' else po[2])
-                            decision = {
-                                "prediction": best_outcome,
-                                "market": market_label,
-                                "odds": pred_odds,
-                                "confidence": confidence,
-                                "rationale": f"Pattern-based: {best_outcome} ({confidence*100:.0f}%) from {total} similar matches"
-                            }
-                            print(f"  Pattern-based prediction: {best_outcome} ({confidence*100:.0f}%)")
-
-            if decision:
-                conf = decision.get('confidence', 0)
-                print(f"  Decision: {decision['prediction']} on {decision['market']} @ {decision['odds']} (conf: {conf:.2%})")
-
-                if PREDICTION_CONFIDENCE_MIN <= conf <= PREDICTION_CONFIDENCE_MAX:
-                    prediction = {
-                        "home": match['home'],
-                        "away": match['away'],
-                        "time": match['time'],
-                        "kickoff_dt": match['kickoff_dt'],
-                        "prediction": decision['prediction'],
-                        "market": market_label,
-                        "odds": decision['odds'],
-                        "confidence": conf,
-                        "rationale": decision.get('rationale', ''),
-                        "ft_odds": ft_odds,
-                        "ht_odds": ht_odds,
-                        "h2h": h2h_stats,
-                        "url": match_url
-                    }
-                    predictions.append(prediction)
-
-                    # Save H2H snapshot
-                    profile_analyzer.save_h2h_snapshot(
-                        match['home'], match['away'], h2h_stats, f"PRED-{len(predictions)}", match['time']
-                    )
-                    # Save odds snapshot
-                    sd = {
-                        "home_team": match['home'], "away_team": match['away'],
-                        "ft_1": ft_odds[0], "ft_x": ft_odds[1], "ft_2": ft_odds[2],
-                        "ht_1": ht_odds[0] if ht_odds else None,
-                        "ht_x": ht_odds[1] if ht_odds else None,
-                        "ht_2": ht_odds[2] if ht_odds else None,
-                        "kickoff_time": match['time'],
-                        "booking_code": f"PRED-{len(predictions)}",
-                        "market": decision['market'],
-                        "prediction": decision['prediction'],
-                        "odds": decision['odds']
-                    }
-                    profile_analyzer.save_odds_snapshot(sd)
-                    print(f"  >>> HIGH CONFIDENCE PREDICTION ({conf:.0%})")
-                else:
-                    print(f"  Confidence {conf:.0%} outside range [{PREDICTION_CONFIDENCE_MIN:.0%}, {PREDICTION_CONFIDENCE_MAX:.0%}]")
+            # ---- Analyze FT market ----
+            if ft_valid:
+                print(f"  [FT] H={ft_odds[0]} X={ft_odds[1]} A={ft_odds[2]}")
+                try:
+                    odds_analysis = odds_pattern_analyzer.analyze_odds_placement_logic(h2h_stats, ft_odds)
+                    print(f"  Odds Logic: {odds_analysis['overall_odds_logic']}")
+                except:
+                    odds_analysis = None
+                ft_decision, ft_msg = profile_analyzer.analyze_and_predict(
+                    match['home'], match['away'], ft_odds, ht_odds, h2h_stats, odds_analysis
+                )
+                _save_prediction_if_confident(predictions, match, ft_decision, ft_msg, "FT 1X2")
             else:
-                print(f"  Skipped: {msg}")
+                print(f"  [FT] Skipped (odds outside range)")
+
+            # ---- Analyze HT market (independent of FT) ----
+            if ht_valid:
+                print(f"  [HT] H={ht_odds[0]} X={ht_odds[1]} A={ht_odds[2]}")
+                try:
+                    odds_analysis = odds_pattern_analyzer.analyze_odds_placement_logic(h2h_stats, ht_odds)
+                    print(f"  Odds Logic: {odds_analysis['overall_odds_logic']}")
+                except:
+                    odds_analysis = None
+                ht_decision, ht_msg = profile_analyzer.analyze_and_predict(
+                    match['home'], match['away'], ht_odds, ht_odds, h2h_stats, odds_analysis
+                )
+                _save_prediction_if_confident(predictions, match, ht_decision, ht_msg, "HT 1X2")
 
             await _safe_go_back(page)
 
@@ -374,6 +309,46 @@ async def _run_prediction_cycle(page):
         notification.send_notification(f"📭 *saint obi Prediction Report*\n{msg}")
 
     return predictions
+
+def _save_prediction_if_confident(predictions, match, decision, msg, market_label):
+    """Save prediction if confidence is in range; print status either way."""
+    if not decision:
+        print(f"  [{market_label}] Skipped: {msg}")
+        return
+    conf = decision.get('confidence', 0)
+    print(f"  [{market_label}] Decision: {decision['prediction']} @ {decision['odds']} (conf: {conf:.2%})")
+    if not (PREDICTION_CONFIDENCE_MIN <= conf <= PREDICTION_CONFIDENCE_MAX):
+        print(f"  Confidence {conf:.0%} outside range [{PREDICTION_CONFIDENCE_MIN:.0%}, {PREDICTION_CONFIDENCE_MAX:.0%}]")
+        return
+    ft_odds = match.get('ft_odds', (None, None, None))
+    ht_odds = match.get('ht_odds', (None, None, None))
+    prediction = {
+        "home": match['home'], "away": match['away'],
+        "time": match['time'], "kickoff_dt": match['kickoff_dt'],
+        "prediction": decision['prediction'], "market": market_label,
+        "odds": decision['odds'], "confidence": conf,
+        "rationale": decision.get('rationale', ''),
+        "ft_odds": ft_odds, "ht_odds": ht_odds,
+        "h2h": match.get('h2h', {}), "url": match.get('url', '')
+    }
+    predictions.append(prediction)
+    profile_analyzer.save_h2h_snapshot(
+        match['home'], match['away'], match.get('h2h', {}),
+        f"PRED-{len(predictions)}", match['time']
+    )
+    sd = {
+        "home_team": match['home'], "away_team": match['away'],
+        "ft_1": ft_odds[0], "ft_x": ft_odds[1], "ft_2": ft_odds[2],
+        "ht_1": ht_odds[0] if ht_odds else None,
+        "ht_x": ht_odds[1] if ht_odds else None,
+        "ht_2": ht_odds[2] if ht_odds else None,
+        "kickoff_time": match['time'],
+        "booking_code": f"PRED-{len(predictions)}",
+        "market": market_label, "prediction": decision['prediction'],
+        "odds": decision['odds']
+    }
+    profile_analyzer.save_odds_snapshot(sd)
+    print(f"  >>> HIGH CONFIDENCE {market_label} PREDICTION ({conf:.0%})")
 
 async def _collect_matches(page):
     """Parse all match rows via JS evaluation. Constructs match URLs from IDs and team names."""

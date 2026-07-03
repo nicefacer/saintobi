@@ -171,9 +171,10 @@ def validate_odds(ft_1, ft_x, ft_2):
     except (ValueError, TypeError):
         return {"valid": False, "reason": "Invalid odd format"}
 
-    # Home AND away both in 2.05-6.50 → full analysis (predict 1, X, or 2)
+    # Match qualifies if draw odds are in 2.05-6.50 (OR both home+away are)
+    draw_in_range = 2.05 <= ft_x <= 6.50
     both_in_range = (2.05 <= ft_1 <= 6.50) and (2.05 <= ft_2 <= 6.50)
-    if both_in_range:
+    if draw_in_range or both_in_range:
         return {"valid": True, "type": "standard", "prediction": None}
 
     return {"valid": False, "reason": f"Odds outside valid ranges (H={ft_1}, D={ft_x}, A={ft_2})"}
