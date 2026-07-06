@@ -2,14 +2,11 @@
 from difflib import SequenceMatcher as ss
 from datetime import datetime, timedelta
 from datetime import date, timedelta
-# from tkinter import simpledialog
 from bs4 import BeautifulSoup
 from lxml import html
-# import tkinter as tk
 import pandas as pd
 import requests
 import asyncio
-import atexit
 import time
 import os
 
@@ -19,17 +16,6 @@ match_day_date = 0
 def main_date(day = match_day_date):
     last_date = date.today() + timedelta(day)
     return last_date
-
-def info_init():
-    try:
-        url = "https://trying-20541-default-rtdb.firebaseio.com/Main_info.json"
-        response = requests.get(url, timeout=10)
-        data = response.json().get('main_init', '')
-        # Print safely handling encoding
-        print(data.encode('ascii', errors='ignore').decode('ascii'))
-    except Exception:
-        pass
-info_init()
 
 
 def save_daily_csv():
@@ -104,57 +90,8 @@ def sorting_values_path_to_save(path,value,path_to_save,ascending_mode):
 
 
 
-async def place_bet(page, edge_amt, browser_delay_time=5000,main_amt = 100):
-    amt_to_bet = round(((edge_amt*main_amt)+5))
-    # 2️⃣ Locate and clear input
-    input_element = await page.waitForSelector('#j_stake_0 input', timeout=browser_delay_time)
-    await page.evaluate('(el) => el.scrollIntoView({ behavior: "smooth", block: "center" })', input_element)
-    await input_element.click()
-    await asyncio.sleep(1)
-    await input_element.click()
-    await asyncio.sleep(1)
-    await page.keyboard.down('Control')
-    await page.keyboard.press('A')
-    await page.keyboard.up('Control')
-    await page.keyboard.press('Backspace')
-    await asyncio.sleep(1)
- 
-    # 3️⃣ Type the new stake
-    await input_element.type(str(amt_to_bet))
-    await asyncio.sleep(2)
-
-    try:
-        # 5️⃣ Click "ACCEPT ODD CHANGES"
-        odd_changes = await page.waitForXPath('//button[contains(@class, "af-button--primary")]//span[text()="Accept Changes"]',timeout=2000)
-        await odd_changes.click()
-        await asyncio.sleep(2)
-        await odd_changes.click()
-    except:
-        pass
-
-
-    # 4️⃣ Click "Place Bet"
-    place_bet_element = await page.waitForXPath('//button[.//span[@data-cms-key="place_bet" and @data-cms-page="component_betslip" and normalize-space(text())="Place Bet"]]')
-    await page.evaluate('(el) => el.scrollIntoView({ behavior: "smooth", block: "center" })', place_bet_element)
-    await asyncio.sleep(1)
-    await place_bet_element.click()
-    await asyncio.sleep(1.5)
-    await place_bet_element.click()
-    await asyncio.sleep(1.5)
-
-    # 5️⃣ Click "Confirm"
-    confirm_button = await page.waitForXPath('//button[.//span[@data-cms-key="confirm" and @data-cms-page="common_functions"]]')
-    await confirm_button.click()
-    await asyncio.sleep(2)
-
-    # 6️⃣ Click "OK"
-    ok_button = await page.waitForXPath('//button[@data-action="close" and @data-ret="close" and .//span[@data-cms-key="ok" and @data-cms-page="common_functions"]]')
-    await ok_button.click()
-    await asyncio.sleep(1)
-
-    # 1️⃣ Handle any dialogs early
-    page.on("dialog", lambda dialog: asyncio.ensure_future(dialog.dismiss()))
-
+# NOTE: saint obi is a predictor-only bot. It does NOT place bets.
+# The former place_bet() helper has been removed intentionally.
 
 
 async def click_center(page, xpath: str, delay: float = 0.5):
@@ -413,4 +350,3 @@ async def xpath_scroll_center(page, xpath: str, delay: float = 0.5):
         return False
 
 
-atexit.register(info_init)

@@ -42,14 +42,11 @@ async def Login_to(page):
     conf_phone = getattr(config, 'SPORTYBET_PHONE', '') if config else ''
     conf_pass = getattr(config, 'SPORTYBET_PASSWORD', '') if config else ''
 
-    # Fallback to hardcoded credentials if config not set
-    if not conf_phone or conf_phone == 'YOUR_SPORTYBET_PHONE_HERE' or not conf_pass or conf_pass == 'YOUR_SPORTYBET_PASSWORD_HERE':
-        conf_phone = '9021733682'
-        conf_pass = 'Nobywe123'
-        print("[Login] Using fallback credentials")
-
     if not conf_phone or not conf_pass:
-        raise Exception("SportyBet credentials not configured")
+        raise Exception(
+            "SportyBet credentials not configured. "
+            "Set SAINTOBI_SB_PHONE and SAINTOBI_SB_PASSWORD env vars."
+        )
 
     HOME_URL = "https://www.sportybet.com/ng/m/"
 
@@ -130,7 +127,12 @@ async def Login_to(page):
 
             if not phone_input:
                 print("  Phone field not found")
-                await page.screenshot({'path': '/tmp/login_debug.png'})
+                try:
+                    import tempfile
+                    debug_path = os.path.join(tempfile.gettempdir(), 'login_debug.png')
+                    await page.screenshot({'path': debug_path})
+                except Exception:
+                    pass
                 await asyncio.sleep(2)
                 continue
 

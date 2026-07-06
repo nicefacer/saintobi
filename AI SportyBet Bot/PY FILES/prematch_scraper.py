@@ -20,6 +20,11 @@ PREMATCH_URL = "https://www.sportybet.com/ng/m/sport/football/today?source=home&
 PREDICTIONS_PENDING_PATH = os.path.join(profile_analyzer.CSV_DIR, 'predictions_pending.csv')
 PREDICTION_CONFIDENCE_MIN = getattr(config, 'PREDICTION_CONFIDENCE_MIN', 0.40)
 PREDICTION_CONFIDENCE_MAX = getattr(config, 'PREDICTION_CONFIDENCE_MAX', 0.95)
+WINDOW_MIN_HOURS = getattr(config, 'MATCH_WINDOW_MIN_HOURS', 1)
+WINDOW_MAX_HOURS = getattr(config, 'MATCH_WINDOW_MAX_HOURS', 24)
+MIN_MATCHES_IN_REPORT = getattr(config, 'MIN_MATCHES_IN_REPORT', 4)
+MAX_MATCHES_IN_REPORT = getattr(config, 'MAX_MATCHES_IN_REPORT', 8)
+TARGET_COMBINED_ODDS = getattr(config, 'TARGET_COMBINED_ODDS', 200.0)
 
 async def scrape_and_predict():
     print("\n[Prematch] Starting automated prediction run...")
@@ -93,7 +98,8 @@ async def _run_prediction_cycle(page):
             return []
 
     now = datetime.now()
-    cutoff = now + timedelta(hours=5)
+    lower = now + timedelta(hours=WINDOW_MIN_HOURS)
+    upper = now + timedelta(hours=WINDOW_MAX_HOURS)
 
     # Collect matches from Today (base page)
     matches = await _collect_matches(page)
@@ -112,7 +118,7 @@ async def _run_prediction_cycle(page):
     print(f"[Prematch] Total matches collected: {len(matches)}")
     _print_matches_table(matches, "ALL matches found")
 
-    # Filter to 5h window and compute combined odds (only count FT-valid matches)
+    # Filter to [now+1h, now+24h] window and compute combined odds (only count FT-valid matches)
     upcoming = []
     combined_odds = 1.0
     for m in matches:
@@ -121,23 +127,26 @@ async def _run_prediction_cycle(page):
             kickoff = datetime.combine(now.date(), t)
             if kickoff < now:
                 kickoff += timedelta(days=1)
-            if now <= kickoff <= cutoff:
+            if lower <= kickoff <= upper:
                 m['kickoff_dt'] = kickoff
                 upcoming.append(m)
                 if m['valid']:
                     combined_odds *= m['ft_odds'][1]
-        except:
+        except Exception:
             pass
 
-    _print_matches_table(upcoming, f"Matches in 5h window (combined odds: {combined_odds:.1f})")
+    _print_matches_table(
+        upcoming,
+        f"Matches in {WINDOW_MIN_HOURS}-{WINDOW_MAX_HOURS}h window (combined odds: {combined_odds:.1f})"
+    )
 
-    # Check combined odds threshold (target: 200+)
-    if combined_odds < 200:
-        print(f"[Prematch] Today insufficient (combined odds: {combined_odds:.1f} < 200). Trying Tomorrow...")
+    # If today's window doesn't reach the target, also fold in Tomorrow's early kickoffs
+    if combined_odds < TARGET_COMBINED_ODDS:
+        print(f"[Prematch] Today insufficient (combined odds: {combined_odds:.1f} "
+              f"< {TARGET_COMBINED_ODDS:.0f}). Trying Tomorrow...")
         await _select_date(page, "Tomorrow")
         await stealth.stealth_sleep(2, 4)
         tomorrow_matches = await _collect_matches(page)
-        # Validate all tomorrow matches
         for m in tomorrow_matches:
             f1, fx, f2 = m.get('ft_odds', (None, None, None))
             if f1 and fx and f2:
@@ -151,19 +160,23 @@ async def _run_prediction_cycle(page):
             try:
                 t = datetime.strptime(m['time'], '%H:%M').time()
                 kickoff = datetime.combine((now + timedelta(days=1)).date(), t)
-                if now <= kickoff <= cutoff:
+                if lower <= kickoff <= upper:
                     m['kickoff_dt'] = kickoff
                     upcoming.append(m)
                     if m['valid']:
                         combined_odds *= m['ft_odds'][1]
-            except:
+            except Exception:
                 pass
         _print_matches_table(upcoming, f"After Tomorrow (combined odds: {combined_odds:.1f})")
 
     print(f"[Prematch] Analyzing {len(upcoming)} matches (combined odds: {combined_odds:.1f})...")
 
     predictions = []
-    for match in upcoming[:15]:
+    # We iterate up to 25 candidates but stop once the report is full.
+    for match in upcoming[:25]:
+        if len(predictions) >= MAX_MATCHES_IN_REPORT:
+            print(f"[Prematch] Report cap ({MAX_MATCHES_IN_REPORT}) reached, stopping scan.")
+            break
         print(f"\n[Prematch] {match['home']} vs {match['away']} @ {match['time']}")
 
         try:
@@ -204,11 +217,17 @@ async def _run_prediction_cycle(page):
             match_slug = f"{match['home']}_vs_{match['away']}".replace(' ', '_')
             match_id = match_url.split('/sr:match:')[-1].split('/')[0] if '/sr:match:' in match_url else '0'
             try:
+                # DOM extraction + toggle clicks + Table tab now takes longer than 20s.
+                # Give it a generous 90s budget; skip only if the widget truly hangs.
                 h2h_stats = await asyncio.wait_for(
-                    _scrape_all_stats_tabs(page, match_slug, match_id), timeout=20
+                    _scrape_all_stats_tabs(
+                        page, match_slug, match_id,
+                        home_team=match['home'], away_team=match['away']
+                    ),
+                    timeout=90,
                 )
             except asyncio.TimeoutError:
-                print(f"  [Stats] timed out, using defaults")
+                print(f"  [Stats] timed out — no stats captured, match will be skipped")
                 h2h_stats = {}
 
             if (not ft_odds or ft_odds[0] is None) and (not ht_odds or ht_odds[0] is None):
@@ -227,10 +246,11 @@ async def _run_prediction_cycle(page):
                 ft_val = profile_analyzer.validate_odds(ft_odds[0], ft_odds[1], ft_odds[2])
                 ft_valid = ft_val["valid"]
 
-            # Validate HT odds (both sides in 2.05-6.50)
+            # Validate HT 1X2 odds (home/away 2.00-6.50 and draw in HT_X list)
             ht_valid = False
             if ht_odds and ht_odds[0] is not None:
-                ht_valid = profile_analyzer.validate_ht_odds(ht_odds[0], ht_odds[2])
+                ht_val = profile_analyzer.validate_ht_odds(ht_odds[0], ht_odds[1], ht_odds[2])
+                ht_valid = ht_val["valid"]
 
             if not ft_valid and not ht_valid:
                 print(f"  Neither FT nor HT odds qualify")
@@ -243,6 +263,25 @@ async def _run_prediction_cycle(page):
             except:
                 pass
 
+            # ---- Fetch pre-match news across the 8 configured sites ----
+            #   Runs in a background thread so it overlaps with the browser
+            #   sitting idle after stats extraction.  Empty result on any
+            #   failure — news is a signal booster, never a hard requirement.
+            news_signals = {"home_team_delta": 0.0, "away_team_delta": 0.0, "notes": []}
+            try:
+                import match_news, concurrent.futures
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as _ex:
+                    fut = _ex.submit(match_news.fetch_match_news, match['home'], match['away'])
+                    news_signals = fut.result(timeout=25)
+                if news_signals.get("notes"):
+                    print(f"  [News] {len(news_signals['notes'])} signal(s) "
+                          f"(home Δ={news_signals['home_team_delta']}, "
+                          f"away Δ={news_signals['away_team_delta']})")
+                    for n in news_signals["notes"][:3]:
+                        print(f"     - {n}")
+            except Exception as e:
+                print(f"  [News] fetch failed ({e}); proceeding with stats only")
+
             # ---- Analyze FT market ----
             if ft_valid:
                 print(f"  [FT] H={ft_odds[0]} X={ft_odds[1]} A={ft_odds[2]}")
@@ -250,10 +289,11 @@ async def _run_prediction_cycle(page):
                     odds_analysis = odds_pattern_analyzer.analyze_odds_placement_logic(h2h_stats, ft_odds)
                     print(f"  Odds Logic: {odds_analysis['overall_odds_logic']}")
                     match['_FT_1X2_odds_logic'] = odds_analysis['overall_odds_logic']
-                except:
+                except Exception:
                     odds_analysis = None
                 ft_decision, ft_msg = profile_analyzer.analyze_and_predict(
-                    match['home'], match['away'], ft_odds, ht_odds, h2h_stats, odds_analysis
+                    match['home'], match['away'], ft_odds, ht_odds, h2h_stats, odds_analysis,
+                    market="FT_1X2", news_signals=news_signals,
                 )
                 _save_prediction_if_confident(predictions, match, ft_decision, ft_msg, "FT 1X2", ft_odds, h2h_stats)
             else:
@@ -266,10 +306,11 @@ async def _run_prediction_cycle(page):
                     odds_analysis = odds_pattern_analyzer.analyze_odds_placement_logic(h2h_stats, ht_odds)
                     print(f"  Odds Logic: {odds_analysis['overall_odds_logic']}")
                     match['_HT_1X2_odds_logic'] = odds_analysis['overall_odds_logic']
-                except:
+                except Exception:
                     odds_analysis = None
                 ht_decision, ht_msg = profile_analyzer.analyze_and_predict(
-                    match['home'], match['away'], ht_odds, ht_odds, h2h_stats, odds_analysis
+                    match['home'], match['away'], ft_odds, ht_odds, h2h_stats, odds_analysis,
+                    market="HT_1X2", news_signals=news_signals,
                 )
                 _save_prediction_if_confident(predictions, match, ht_decision, ht_msg, "HT 1X2", ht_odds, h2h_stats)
 
@@ -496,35 +537,15 @@ def _save_tab_csv(match_dir, tab_name, lines):
     except:
         pass
 
-async def _scrape_all_stats_tabs(page, match_slug, match_id):
-    """Click Stats main tab, then iterate all sub-tabs, extract and save data."""
-    h2h_stats = {
-        "total_meetings": 0, "home_wins": 0, "draws": 0, "away_wins": 0,
-        "home_goals": 0, "away_goals": 0, "highest_home_win": "",
-        "home_league_pos": "", "away_league_pos": "",
-        "home_form_pct": 0, "away_form_pct": 0,
-        "home_form_last5": "", "away_form_last5": "",
-        "home_avg_pts": 0, "away_avg_pts": 0,
-        "home_avg_goals_scored": 0, "away_avg_goals_scored": 0,
-        "home_avg_goals_conceded": 0, "away_avg_goals_conceded": 0,
-        "season_home_goals_avg": 0, "season_away_goals_avg": 0,
-        "home_btts_pct": 50, "away_btts_pct": 50,
-        "home_over25_pct": 50, "away_over25_pct": 50,
-        "home_ht_win_pct": 30, "away_ht_win_pct": 20,
-        "home_fts_pct": 20, "away_fts_pct": 30,
-        "home_cs_pct": 30, "away_cs_pct": 20,
-        "home_win_prob": 45, "draw_prob": 28, "away_win_prob": 27,
-        "win_prob_home_pct": 45, "win_prob_draw_pct": 28, "win_prob_away_pct": 27,
-        "home_mp": 0, "home_pts": 0, "home_win_pct": 0,
-        "home_total_goals": 0, "away_mp": 0, "away_pts": 0, "away_win_pct": 0,
-        "away_total_goals": 0,
-        "home_yellow_cards": 0, "home_total_cards": 0,
-        "away_yellow_cards": 0, "away_total_cards": 0,
-        "home_over15_pct": 50, "away_over15_pct": 50,
-        "home_ht_over05_pct": 50, "away_ht_over05_pct": 50,
-        "home_ht_over15_pct": 50, "away_ht_over15_pct": 50,
-    }
+async def _scrape_all_stats_tabs(page, match_slug, match_id, home_team="", away_team=""):
+    """
+    Click the Stats main tab, iterate its sub-tabs (H2H, H2H(New), Probability,
+    Table — the four the bot analyses), and extract data via DOM queries.
+    Missing fields are LEFT OUT of the returned dict.
+    """
+    from history_scraper import get_table_tab_data
 
+    h2h_stats = {}
     match_dir = os.path.join(profile_analyzer.CSV_DIR, 'match_stats', f"{match_slug}_{match_id}")
     os.makedirs(match_dir, exist_ok=True)
 
@@ -534,10 +555,7 @@ async def _scrape_all_stats_tabs(page, match_slug, match_id):
             () => {
                 const lis = document.querySelectorAll('li.m-nav-item');
                 for (const li of lis) {
-                    if (li.textContent.trim() === 'Stats') {
-                        li.click();
-                        return true;
-                    }
+                    if (li.textContent.trim() === 'Stats') { li.click(); return true; }
                 }
                 return false;
             }
@@ -546,9 +564,20 @@ async def _scrape_all_stats_tabs(page, match_slug, match_id):
             print(f"  [Stats] Main tab not found")
             return h2h_stats
 
-        await stealth.stealth_sleep(2, 4)
+        # Wait for the stats surface to actually mount
+        try:
+            await page.waitForFunction(
+                "() => document.querySelectorAll('li.m-type-item.m-snap-nav-item').length > 0",
+                {'timeout': 10000, 'polling': 500}
+            )
+        except Exception:
+            pass
+        await stealth.stealth_sleep(1, 2)
 
-        sub_tab_names = ['H2H', 'H2H(New)', 'Comparison', 'Probability']
+        # Order matters: H2H(New) mounts the .sr-hth widget which some other tabs
+        # share; Table is opened last so its own toggle clicks don't fight the
+        # season-stats toggles from the H2H tab.
+        sub_tab_names = ['H2H', 'H2H(New)', 'Probability', 'Table']
 
         for tab_name in sub_tab_names:
             try:
@@ -556,10 +585,7 @@ async def _scrape_all_stats_tabs(page, match_slug, match_id):
                     () => {{
                         const items = document.querySelectorAll('li.m-type-item.m-snap-nav-item');
                         for (const li of items) {{
-                            if (li.textContent.trim() === '{tab_name}') {{
-                                li.click();
-                                return true;
-                            }}
+                            if (li.textContent.trim() === '{tab_name}') {{ li.click(); return true; }}
                         }}
                         return false;
                     }}
@@ -567,22 +593,20 @@ async def _scrape_all_stats_tabs(page, match_slug, match_id):
                 if not clicked:
                     continue
 
-                await asyncio.sleep(1.5)
-
-                # Get the page content and extract data
-                content = await page.content()
-                soup = BeautifulSoup(content, 'html.parser')
-                lines = _extract_tab_text(soup)
-                _save_tab_csv(match_dir, tab_name, lines)
-
-                # Parse relevant stats from H2H tab into h2h_stats dict
                 if tab_name == 'H2H':
                     h2h_stats.update(await get_h2h_tab_data(page))
                 elif tab_name == 'H2H(New)':
                     h2h_stats.update(await get_h2h_new_tab_data(page))
                 elif tab_name == 'Probability':
-                    prob_data = await _parse_probability_tab(soup)
-                    h2h_stats.update(prob_data)
+                    h2h_stats.update(await _parse_probability_tab(page))
+                elif tab_name == 'Table':
+                    h2h_stats.update(await get_table_tab_data(page, home_team, away_team))
+
+                # Archive a plain-text snapshot of the tab for offline debugging
+                content = await page.content()
+                soup = BeautifulSoup(content, 'html.parser')
+                lines = _extract_tab_text(soup)
+                _save_tab_csv(match_dir, tab_name, lines)
 
             except Exception as e:
                 print(f"  [Stats/{tab_name}] {e}")
@@ -593,24 +617,86 @@ async def _scrape_all_stats_tabs(page, match_slug, match_id):
 
     return h2h_stats
 
-async def _parse_probability_tab(soup):
-    """Extract win probability data from Probability sub-tab."""
-    data = {}
-    text = soup.get_text(separator=' ', strip=True)
-    # Look for percentage patterns like "45%" "28%" "27%" near "win" or "probability"
-    import re
-    pcts = re.findall(r'(\d+)%', text)
-    if len(pcts) >= 3:
-        try:
-            data['home_win_prob'] = float(pcts[0])
-            data['draw_prob'] = float(pcts[1])
-            data['away_win_prob'] = float(pcts[2])
-            data['win_prob_home_pct'] = float(pcts[0])
-            data['win_prob_draw_pct'] = float(pcts[1])
-            data['win_prob_away_pct'] = float(pcts[2])
-        except:
-            pass
-    return data
+
+async def _parse_probability_tab(page):
+    """
+    Extract BOTH probability triples (Final Result + Halftime Result) from the
+    Probability sub-tab via DOM queries against .sr-winprobability's two
+    .sr-triplestackedchart children.
+
+    Returns keys:
+      win_prob_home_pct, win_prob_draw_pct, win_prob_away_pct  (Final Result — headline)
+      final_prob_home_pct, final_prob_draw_pct, final_prob_away_pct  (aliases)
+      ht_prob_home_pct, ht_prob_draw_pct, ht_prob_away_pct  (Halftime Result)
+    Missing fields are OMITTED.
+    """
+    from history_scraper import wait_for_stats_content
+    # Wait for the actual widget to mount
+    try:
+        await page.waitForSelector('.sr-winprobability', {'timeout': 20000})
+    except Exception:
+        return {}
+    ok = await wait_for_stats_content(page, ['Win Probability', 'Final Result'], timeout=10000)
+    if not ok:
+        return {}
+
+    return await page.evaluate(r"""
+        () => {
+            const out = {};
+            const wp = document.querySelector('.sr-winprobability');
+            if (!wp) return out;
+
+            const numOf = (s) => {
+                const m = String(s).match(/-?\d+(?:\.\d+)?/);
+                return m ? parseFloat(m[0]) : null;
+            };
+
+            // Two triple-stacked charts inside .sr-winprobability__bars-charts:
+            //   [0] = Final Result   [1] = Halftime Result
+            const charts = wp.querySelectorAll('.sr-triplestackedchart');
+            const readChart = (chart) => {
+                if (!chart) return null;
+                // Home value: .sr-triplestackedchart__stack-number.srt-home-1
+                // Draw value: .sr-triplestackedchart__stack-middle-number
+                // Away value: .sr-triplestackedchart__stack-number.srt-away-1
+                const homeEl = chart.querySelector('.sr-triplestackedchart__stack-number.srt-home-1');
+                const drawEl = chart.querySelector('.sr-triplestackedchart__stack-middle-number');
+                const awayEl = chart.querySelector('.sr-triplestackedchart__stack-number.srt-away-1');
+                return {
+                    home: numOf(homeEl && homeEl.textContent),
+                    draw: numOf(drawEl && drawEl.textContent),
+                    away: numOf(awayEl && awayEl.textContent),
+                };
+            };
+
+            const final = readChart(charts[0]);
+            const half  = readChart(charts[1]);
+
+            if (final) {
+                if (final.home !== null) {
+                    out.win_prob_home_pct = final.home;
+                    out.home_win_prob     = final.home;
+                    out.final_prob_home_pct = final.home;
+                }
+                if (final.draw !== null) {
+                    out.win_prob_draw_pct = final.draw;
+                    out.draw_prob         = final.draw;
+                    out.final_prob_draw_pct = final.draw;
+                }
+                if (final.away !== null) {
+                    out.win_prob_away_pct = final.away;
+                    out.away_win_prob     = final.away;
+                    out.final_prob_away_pct = final.away;
+                }
+            }
+            if (half) {
+                if (half.home !== null) out.ht_prob_home_pct = half.home;
+                if (half.draw !== null) out.ht_prob_draw_pct = half.draw;
+                if (half.away !== null) out.ht_prob_away_pct = half.away;
+            }
+            return out;
+        }
+    """)
 
 async def _scrape_market_odds(page):
     """Scrape FT 1X2 and Halftime odds from the match page (Markets tab active by default)."""
@@ -682,9 +768,44 @@ async def _safe_go_back(page):
         pass
 
 def _save_pending_predictions(predictions):
-    """Save high-confidence predictions to CSV for settlement tracking."""
+    """
+    Save high-confidence predictions to CSV for settlement tracking.
+    Deduplicates against existing rows on (home, away, kickoff, market) — prevents the
+    hourly --loop from writing the same prediction 5+ times before kickoff.
+    Persists the H2H feature bag so settlement can log real features into decision_log.
+    """
+    df_old = None
+    if os.path.exists(PREDICTIONS_PENDING_PATH):
+        try:
+            df_old = pd.read_csv(PREDICTIONS_PENDING_PATH)
+        except Exception:
+            df_old = None
+
+    existing_keys = set()
+    if df_old is not None and not df_old.empty:
+        for _, r in df_old.iterrows():
+            existing_keys.add((
+                str(r.get('HOME_TEAM', '')).strip().lower(),
+                str(r.get('AWAY_TEAM', '')).strip().lower(),
+                str(r.get('KICKOFF_DATETIME', '')).strip(),
+                str(r.get('MARKET', '')).strip(),
+            ))
+
     rows = []
     for p in predictions:
+        key = (
+            str(p['home']).strip().lower(),
+            str(p['away']).strip().lower(),
+            p['kickoff_dt'].strftime("%Y-%m-%d %H:%M"),
+            str(p['market']).strip(),
+        )
+        if key in existing_keys:
+            continue
+        existing_keys.add(key)
+
+        h2h = p.get('h2h', {}) or {}
+        ht_odds = p.get('ht_odds') or (None, None, None)
+
         rows.append({
             "TIMESTAMP": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "HOME_TEAM": p['home'],
@@ -698,23 +819,44 @@ def _save_pending_predictions(predictions):
             "FT_1": p['ft_odds'][0],
             "FT_X": p['ft_odds'][1],
             "FT_2": p['ft_odds'][2],
+            "HT_1": ht_odds[0], "HT_X": ht_odds[1], "HT_2": ht_odds[2],
             "MATCH_URL": p['url'],
+            # persisted stats — settlement uses these when writing decision_log
+            "TOTAL_MEETINGS": h2h.get("total_meetings"),
+            "HOME_WINS": h2h.get("home_wins"),
+            "DRAWS": h2h.get("draws"),
+            "AWAY_WINS": h2h.get("away_wins"),
+            "HOME_LEAGUE_POS": h2h.get("home_league_pos"),
+            "AWAY_LEAGUE_POS": h2h.get("away_league_pos"),
+            "HOME_FORM_LAST5": h2h.get("home_form_last5"),
+            "AWAY_FORM_LAST5": h2h.get("away_form_last5"),
+            "HOME_WIN_PROB": h2h.get("win_prob_home_pct"),
+            "DRAW_PROB": h2h.get("win_prob_draw_pct"),
+            "AWAY_WIN_PROB": h2h.get("win_prob_away_pct"),
+            "HOME_AVG_GOALS": h2h.get("home_avg_goals_scored"),
+            "AWAY_AVG_GOALS": h2h.get("away_avg_goals_scored"),
+            "HOME_BTTS_PCT": h2h.get("home_btts_pct"),
+            "AWAY_BTTS_PCT": h2h.get("away_btts_pct"),
+            "HOME_OVER25_PCT": h2h.get("home_over25_pct"),
+            "AWAY_OVER25_PCT": h2h.get("away_over25_pct"),
             "STATUS": "Pending",
             "ACTUAL_RESULT": "",
             "WAS_CORRECT": "",
             "SETTLEMENT_DATE": ""
         })
+
+    if not rows:
+        print(f"[Prematch] All {len(predictions)} predictions were duplicates of existing pending rows — none added.")
+        return
+
     df_new = pd.DataFrame(rows)
-    if os.path.exists(PREDICTIONS_PENDING_PATH):
-        try:
-            df_old = pd.read_csv(PREDICTIONS_PENDING_PATH)
-            df_combined = pd.concat([df_old, df_new], ignore_index=True)
-            df_combined.to_csv(PREDICTIONS_PENDING_PATH, index=False)
-        except:
-            df_new.to_csv(PREDICTIONS_PENDING_PATH, index=False)
+    if df_old is not None and not df_old.empty:
+        df_combined = pd.concat([df_old, df_new], ignore_index=True)
+        df_combined.to_csv(PREDICTIONS_PENDING_PATH, index=False)
     else:
         df_new.to_csv(PREDICTIONS_PENDING_PATH, index=False)
-    print(f"[Prematch] Saved {len(predictions)} pending predictions to CSV")
+    print(f"[Prematch] Saved {len(rows)} new pending predictions to CSV "
+          f"({len(predictions) - len(rows)} were duplicates and skipped)")
 
 def _build_human_reason(prediction_label, odds_logic, h2h, mkt_odds):
     h = h2h or {}

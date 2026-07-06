@@ -41,188 +41,792 @@ H2H_NEW_FIELDS = [
     "away_yellow_cards", "away_total_cards",
 ]
 
-async def get_h2h_tab_data(page):
-    data = {}
+async def wait_for_stats_content(page, markers, timeout=15000):
+    """
+    Wait until the *active* sub-tab pane's real content has replaced the
+    'Loading...' skeleton.  We scope the text search to the currently-visible
+    `.m-sub-tab` container (the direct child of the stats surface that holds
+    the active sub-tab's content).  This prevents cross-tab bleed — e.g. the
+    Probability tab staying mounted and satisfying markers meant for H2H(New).
+
+    `markers` is a list of substrings; ANY one appearing in the scoped text
+    is enough.  Returns True if we saw content, False on timeout.
+    """
+    js_markers = "[" + ", ".join(f'"{m}"' for m in markers) + "]"
+    # Search on document.body — the earlier .m-sub-tab scoping picked up the
+    # (irrelevant) Markets sub-nav container.  We rely on tight marker strings
+    # for anti-bleed (e.g. Suduva vs Transinvest: 'Previous meetings').
+    js = (
+        "() => {"
+        "  const t = document.body ? (document.body.innerText || '') : '';"
+        "  if (!t) return false;"
+        "  if (t.includes('Data Failed loading') || t.includes('Please turn JavaScript')) return false;"
+        f"  const markers = {js_markers};"
+        "  for (const m of markers) { if (t.includes(m)) return true; }"
+        "  return false;"
+        "}"
+    )
     try:
-        content = await page.content()
-        soup = BeautifulSoup(content, 'html.parser')
-        text = soup.get_text(separator=' ', strip=True)
-        # League position & form
-        for line in text.split('\n'):
-            low = line.lower().strip()
-            if 'league position' in low or 'league pos' in low:
-                data['home_league_pos'] = line
-            if '%' in low and 'form' in low:
-                parts = line.split()
-                for p in parts:
-                    if '%' in p:
-                        try:
-                            data['home_form_pct'] = float(p.replace('%',''))
-                        except: pass
-                        break
-        # Form strings (W/D/L)
-        for elem in soup.find_all(text=True):
-            t = elem.strip()
-            if t and all(c in 'WDL' for c in t) and len(t) == 5:
-                if 'home_form_last5' not in data:
-                    data['home_form_last5'] = t
-                elif 'away_form_last5' not in data:
-                    data['away_form_last5'] = t
-        # Previous meetings
-        prev_meets = soup.find_all(text=lambda x: x and 'Wins' in x)
-        for pm in prev_meets[:2]:
-            parts = pm.parent.get_text(strip=True).split()
-            for i, p in enumerate(parts):
-                if p == 'Wins':
-                    try:
-                        if 'home_wins' not in data:
-                            data['home_wins'] = int(parts[i+1])
-                        elif 'away_wins' not in data:
-                            data['away_wins'] = int(parts[i+1])
-                    except: pass
-                elif p == 'Draws':
-                    try:
-                        data['draws'] = int(parts[i+1])
-                    except: pass
-        # Averages
-        avg_sections = soup.find_all(text=lambda x: x and 'Averages' in x)
-        for av in avg_sections:
-            parent = av.parent
-            siblings = parent.find_all(text=True)
-            for s in siblings:
-                s = s.strip()
-                try:
-                    val = float(s)
-                    if 'home_avg_pts' not in data:
-                        data['home_avg_pts'] = val
-                    elif 'away_avg_pts' not in data:
-                        data['away_avg_pts'] = val
-                    elif 'home_avg_goals_scored' not in data:
-                        data['home_avg_goals_scored'] = val
-                    elif 'away_avg_goals_scored' not in data:
-                        data['away_avg_goals_scored'] = val
-                except: pass
-    except Exception as e:
-        print(f"  [H2H Tab Parse Error] {e}")
+        await page.waitForFunction(js, {'timeout': timeout, 'polling': 500})
+        return True
+    except Exception:
+        return False
+
+
+async def _click_season_stats_toggle(page, label):
+    """Click the Overall/Home/Away toggle inside the H2H tab's Season Stats block."""
+    return await page.evaluate(
+        "(lbl) => {"
+        " const tabs = document.querySelectorAll('.sr-seasonstats .sr-slidertabs__tab');"
+        " for (const t of tabs) {"
+        "   const s = t.querySelector('.srm-tabtext span');"
+        "   if (s && s.textContent.trim().toLowerCase() === lbl.toLowerCase()) {"
+        "     t.scrollIntoView({block:'center'}); t.click(); return true;"
+        "   }"
+        " }"
+        " return false;"
+        "}",
+        label,
+    )
+
+
+async def _read_season_stats_bars(page):
+    """
+    Read the Season Stats chart values for the currently active toggle.
+    Returns {home_scored, away_scored, home_conceded, away_conceded} or {} on failure.
+    """
+    return await page.evaluate(r"""
+        () => {
+            const block = document.querySelector('.sr-seasonstats__content-wrapper');
+            if (!block) return {};
+            // The chart values live inside the two <sr-stackedcomparisonchart> SVGs.
+            // innerText joins visible text nodes; the axis labels appear first, then
+            // the two team values.  Pattern (as observed):
+            //   AVG GOALS SCORED
+            //   +0.8 +1.6 +2.4       (positive axis labels)
+            //   <axis> <homeVal> <awayVal>
+            //   -0.8 -1.6 -2.4       (negative axis labels)
+            //   <axis> <homeVal> <awayVal>
+            //   CONCEDED
+            const raw = (block.innerText || '').replace(/\r/g, '');
+            const nums = [...raw.matchAll(/-?\d+(?:\.\d+)?/g)].map(m => parseFloat(m[0]));
+            // Filter out axis labels: axis is a multiple of 0.8 (e.g. ±0.8/1.6/2.4)
+            // AND appears in a 3-tuple.  We keep only the numbers that fall BETWEEN
+            // groups of axis labels — those are the actual bar values.
+            // Split the number stream into groups; discard any triple that looks like
+            // {0.8, 1.6, 2.4} (or negative variant).
+            const isAxis = (a, b, c) => (
+                Math.abs(b - 2*a) < 0.05 && Math.abs(c - 3*a) < 0.05
+            );
+            const kept = [];
+            let i = 0;
+            while (i < nums.length) {
+                if (i + 2 < nums.length && isAxis(Math.abs(nums[i]), Math.abs(nums[i+1]), Math.abs(nums[i+2]))) {
+                    i += 3; // skip axis triple
+                    continue;
+                }
+                kept.push(nums[i]);
+                i += 1;
+            }
+            // Now expect 6 numbers total: axis-baseline, home_scored, away_scored,
+            // axis-baseline, home_conceded, away_conceded.  In practice the baseline
+            // is repeated for scored + conceded (same reference line).  The first of
+            // each triple is the reference; second = home, third = away.
+            if (kept.length < 6) return { _raw_kept: kept };
+            return {
+                home_scored:   kept[1],
+                away_scored:   kept[2],
+                home_conceded: kept[4],
+                away_conceded: kept[5],
+            };
+        }
+    """)
+
+
+async def get_h2h_tab_data(page):
+    """
+    Extract H2H tab stats via DOM queries against SportyBet's stats widget.
+    Missing fields are OMITTED from the returned dict.
+
+    Returns keys:
+      home_team, away_team,
+      home_league_pos, away_league_pos,
+      home_form_pct, away_form_pct,
+      home_last5 (list of {result, opp_abbr, opp_full, score}),
+      away_last5 (same shape),
+      total_meetings, home_wins, draws, away_wins,
+      highest_home_win {score, date},
+      highest_away_win {score, date},
+      h2h_last5 (list of {date, league, matchday, home, score, away}),
+      h2h_avg_pts_home, h2h_avg_pts_away,
+      h2h_avg_goals_scored_home, h2h_avg_goals_scored_away,
+      home_next5, away_next5 (list of {date, opp}),
+      season_{overall|home|away}_{home|away}_avg_{scored|conceded}
+    """
+    # Wait for the widget to actually mount and finish loading
+    try:
+        await page.waitForSelector('.sr-headtohead', {'timeout': 20000})
+    except Exception:
+        print("  [H2H Tab] .sr-headtohead never mounted — returning empty")
+        return {}
+    # Also wait for at least one team badge + a Previous Meetings marker in text
+    ok = await wait_for_stats_content(page, ['Previous meetings', 'Last 5 Matches'], timeout=15000)
+    if not ok:
+        print("  [H2H Tab] content markers absent — returning empty")
+        return {}
+
+    # Scroll the H2H pane to trigger lazy-loaded sections (Previous meetings
+    # rows, Next 5 Matches, Season Stats bars).  Without this, the extractor
+    # runs before the deep sections mount.
+    try:
+        await page.evaluate("""
+            () => new Promise((resolve) => {
+                const step = 400;
+                const total = document.body.scrollHeight;
+                let y = 0;
+                const iv = setInterval(() => {
+                    window.scrollBy(0, step);
+                    y += step;
+                    if (y >= total) { clearInterval(iv); resolve(); }
+                }, 100);
+                setTimeout(() => { clearInterval(iv); resolve(); }, 4000);
+            })
+        """)
+        # Wait for Next 5 Matches / H2H last-5 rows to actually mount
+        await page.waitForSelector(
+            '.sr-nextmatches, .sr-meeting__wrapper',
+            {'timeout': 8000},
+        )
+    except Exception:
+        pass
+    await asyncio.sleep(1)
+
+    # ---- Read all static content in a single DOM walk ----
+    data = await page.evaluate(r"""
+        () => {
+            const out = {};
+            const q = (sel, ctx) => (ctx || document).querySelector(sel);
+            const qa = (sel, ctx) => Array.from((ctx || document).querySelectorAll(sel));
+            const txt = (el) => el ? (el.textContent || '').trim() : '';
+            const num = (s) => { const m = String(s).match(/-?\d+(?:\.\d+)?/); return m ? parseFloat(m[0]) : null; };
+
+            // ---- Team names ----
+            const nameHome = q('.sr-matchteamheader__left .sr-matchteamheader__team');
+            const nameAway = q('.sr-matchteamheader__right .sr-matchteamheader__team');
+            if (nameHome) out.home_team = txt(nameHome);
+            if (nameAway) out.away_team = txt(nameAway);
+
+            // ---- League positions (plain integer badges) ----
+            const posHome = q('.sr-leaguepositionform__position-chart:not(.sr-leaguepositionform__position-chart-away) .sr-positionchart__box-content');
+            const posAway = q('.sr-leaguepositionform__position-chart-away .sr-positionchart__box-content');
+            if (posHome) out.home_league_pos = parseInt(txt(posHome), 10);
+            if (posAway) out.away_league_pos = parseInt(txt(posAway), 10);
+
+            // ---- Form % donuts ----
+            const formHome = q('.sr-leaguepositionform__circular-chart-home .sr-procvaltext__component-value');
+            const formAway = q('.sr-leaguepositionform__circular-chart-away .sr-procvaltext__component-value');
+            const parsePct = (el) => { if (!el) return null; const s = txt(el).replace('%',''); const n = parseFloat(s); return isNaN(n) ? null : n; };
+            const fh = parsePct(formHome); if (fh !== null) out.home_form_pct = fh;
+            const fa = parsePct(formAway); if (fa !== null) out.away_form_pct = fa;
+
+            // ---- Each team's Last 5 matches (individual rows) ----
+            const collectLast5 = (rootSel) => {
+                const rows = qa('.sr-last-matches__match', q(rootSel));
+                return rows.map(r => {
+                    const wdlEl = r.querySelector('.sr-last-matches__wdl');
+                    const wdl = wdlEl ? txt(wdlEl).replace(/[^WDL]/g,'').slice(0,1) : '';
+                    const oppAbbr = txt(r.querySelector('.sr-last-matches__team'));
+                    const oppFull = txt(r.querySelector('.sr-last-matches__team-full'));
+                    const score = txt(r.querySelector('.sr-last-matches__score'));
+                    return { result: wdl, opp_abbr: oppAbbr, opp_full: oppFull, score };
+                });
+            };
+            const h5 = collectLast5('.sr-last-matches--left');
+            const a5 = collectLast5('.sr-last-matches--right');
+            if (h5.length) out.home_last5 = h5;
+            if (a5.length) out.away_last5 = a5;
+            // Also emit the aggregated WDL string for backward compatibility
+            if (h5.length) out.home_form_last5 = h5.map(r => r.result).join('');
+            if (a5.length) out.away_form_last5 = a5.map(r => r.result).join('');
+
+            // ---- Previous meetings totals (2 / 3 / 1) ----
+            const winHome = q('.sr-lastmeetingsresults__team-holder-home .sr-lastmeetingsresults__win-count');
+            const winAway = q('.sr-lastmeetingsresults__team-holder-away .sr-lastmeetingsresults__win-count');
+            const drawEl  = q('.sr-lastmeetingsresults .sr-largevalsmalltext__component-value');
+            if (winHome) out.home_wins = parseInt(txt(winHome), 10);
+            if (winAway) out.away_wins = parseInt(txt(winAway), 10);
+            if (drawEl)  out.draws     = parseInt(txt(drawEl),  10);
+            if (out.home_wins !== undefined && out.away_wins !== undefined && out.draws !== undefined) {
+                out.total_meetings = out.home_wins + out.draws + out.away_wins;
+            }
+
+            // ---- Highest win (score + date) for both teams ----
+            const hwHomeScore = q('.sr-lastmeetingsresults__highest-win-team1 .sr-lastmeetingsresults__highest-win-score');
+            const hwHomeDate  = q('.sr-lastmeetingsresults__highest-win-team1 .sr-lastmeetingsresults__highest-win-date');
+            const hwAwayScore = q('.sr-lastmeetingsresults__highest-win-team2 .sr-lastmeetingsresults__highest-win-score');
+            const hwAwayDate  = q('.sr-lastmeetingsresults__highest-win-team2 .sr-lastmeetingsresults__highest-win-date');
+            if (hwHomeScore) out.highest_home_win = { score: txt(hwHomeScore), date: txt(hwHomeDate) };
+            if (hwAwayScore) out.highest_away_win = { score: txt(hwAwayScore), date: txt(hwAwayDate) };
+
+            // ---- H2H last 5 meetings (per-meeting rows) ----
+            //   .sr-meeting__wrapper contains:
+            //     .sr-meeting__title  (date + sep + league + round spans)
+            //     .sr-meeting__match
+            //       .sr-meeting__team.sr-meeting__team-left
+            //         .sr-meeting__teamName-name  (team name)
+            //         .sr-meeting__result         (score)
+            //       .sr-meeting__team.sr-meeting__team-right (same shape)
+            const meetings = qa('.sr-meeting__wrapper');
+            if (meetings.length) {
+                out.h2h_last5 = meetings.map(m => {
+                    // Date: FIRST span child of title
+                    const titleEl = m.querySelector('.sr-meeting__title');
+                    let date = '';
+                    if (titleEl) {
+                        const firstSpan = titleEl.querySelector('span');
+                        date = txt(firstSpan);
+                    }
+                    const leagueEl = m.querySelector('.sr-meeting__titleLeague');
+                    const roundEl  = m.querySelector('.sr-meeting__titleRound');
+
+                    const leftTeam  = m.querySelector('.sr-meeting__team-left .sr-meeting__teamName-name')
+                                   || m.querySelector('.sr-meeting__team-left .sr-meeting__teamName-medium');
+                    const rightTeam = m.querySelector('.sr-meeting__team-right .sr-meeting__teamName-name')
+                                   || m.querySelector('.sr-meeting__team-right .sr-meeting__teamName-medium');
+
+                    const leftScore  = m.querySelector('.sr-meeting__team-left .sr-meeting__result');
+                    const rightScore = m.querySelector('.sr-meeting__team-right .sr-meeting__result');
+                    const score = (leftScore && rightScore)
+                                  ? `${txt(leftScore)}:${txt(rightScore)}`
+                                  : '';
+                    return {
+                        date,
+                        league:    txt(leagueEl),
+                        matchday:  txt(roundEl),
+                        home_team: txt(leftTeam),
+                        away_team: txt(rightTeam),
+                        score,
+                    };
+                });
+            }
+
+            // ---- H2H averages (Points, Goals Scored) ----
+            const dualCharts = qa('.sr-dualslidechart');
+            for (const c of dualCharts) {
+                const title = (txt(c.querySelector('.sr-dualslidechart__title')) || '').toLowerCase();
+                const l = txt(c.querySelector('.sr-dualslidechart__labelLeft'));
+                const r = txt(c.querySelector('.sr-dualslidechart__labelRight'));
+                if (title.includes('points')) {
+                    if (l) out.h2h_avg_pts_home = parseFloat(l);
+                    if (r) out.h2h_avg_pts_away = parseFloat(r);
+                } else if (title.includes('goals scored') || title.includes('goals')) {
+                    if (l) out.h2h_avg_goals_scored_home = parseFloat(l);
+                    if (r) out.h2h_avg_goals_scored_away = parseFloat(r);
+                }
+            }
+
+            // ---- Next 5 Matches for each team ----
+            //   Container:  .sr-nextmatches
+            //     Home team column:  ul.sr-nextmatches__side.srm-left
+            //     Away team column:  ul.sr-nextmatches__side.srm-right
+            //     Each row: li.sr-nextmatches__match-holder with
+            //       .sr-nextmatches__match-holder-date
+            //       .sr-nextmatches__match-holder-tournament
+            //       .sr-nextmatches__match-holder-team-name  (opponent)
+            const collectNext = (sideSel) => {
+                const side = q(sideSel);
+                if (!side) return [];
+                return qa('.sr-nextmatches__match-holder', side).map(li => ({
+                    date:   txt(li.querySelector('.sr-nextmatches__match-holder-date')),
+                    league: txt(li.querySelector('.sr-nextmatches__match-holder-tournament')),
+                    opp:    txt(li.querySelector('.sr-nextmatches__match-holder-team-name')),
+                })).filter(x => x.date || x.opp);
+            };
+            const h_next = collectNext('.sr-nextmatches__side.srm-left');
+            const a_next = collectNext('.sr-nextmatches__side.srm-right');
+            if (h_next.length) out.home_next5 = h_next;
+            if (a_next.length) out.away_next5 = a_next;
+
+
+            return out;
+        }
+    """)
+
+    # ---- Season Stats: click OVERALL, HOME, AWAY and capture bars for each ----
+    for label, key in (("Overall", "overall"), ("Home", "home"), ("Away", "away")):
+        if not await _click_season_stats_toggle(page, label):
+            continue
+        # Give the bar animation a moment to settle
+        await asyncio.sleep(1.2)
+        bars = await _read_season_stats_bars(page)
+        if bars and 'home_scored' in bars:
+            data[f'season_{key}_home_avg_scored']   = bars['home_scored']
+            data[f'season_{key}_home_avg_conceded'] = bars['home_conceded']
+            data[f'season_{key}_away_avg_scored']   = bars['away_scored']
+            data[f'season_{key}_away_avg_conceded'] = bars['away_conceded']
+
     return data
 
+
 async def get_h2h_new_tab_data(page):
-    data = {}
+    """
+    Extract H2H(New) tab stats via DOM queries against SportyBet's stats widget.
+    Missing fields are OMITTED.
+
+    Returns keys — grouped by section:
+
+    Head-to-Head Team Averages (with League average):
+      hth_goals_scored, hth_league_goals_scored,
+      hth_btts_pct, hth_league_btts_pct,
+      hth_over15_pct, hth_league_over15_pct,
+      hth_over25_pct, hth_league_over25_pct,
+      hth_total_cards, hth_home_cards, hth_away_cards,
+      hth_corners, hth_home_corners, hth_away_corners
+
+    Win Probability:
+      win_prob_home_pct, win_prob_draw_pct, win_prob_away_pct
+      (also mirrored as home_win_prob / draw_prob / away_win_prob)
+
+    Previous Meetings:
+      total_meetings, home_wins, draws, away_wins
+
+    Per-team headline (POS/MP/PTS):
+      home_pos, home_mp, home_pts   (with home_ prefix for home team)
+      away_pos, away_mp, away_pts   (with away_ prefix for away team)
+
+    Per-team WDL last-5 strings (three variants each):
+      home_last5_overall, home_last5_home, home_last5_away
+      away_last5_overall, away_last5_home, away_last5_away
+
+    Per-team 3-column HT Win %, First to score, Clean sheets:
+      home_ht_win_pct_{overall,home,away}
+      home_fts_pct_{overall,home,away}
+      home_cs_pct_{overall,home,away}
+      away_ht_win_pct_{overall,home,away}
+      away_fts_pct_{overall,home,away}
+      away_cs_pct_{overall,home,away}
+
+    TEAM STATS 4-column table (per row, 4 values):
+      For row label R:
+        home_{snake_case(R)}_home, home_{snake_case(R)}_overall,
+        away_{snake_case(R)}_overall, away_{snake_case(R)}_away
+
+    Recent-form match lists (per team):
+      home_last_matches (list of {date, league, result, home, score, away})
+      away_last_matches (same)
+    """
+    # Wait for actual H2H(New) widget to mount
     try:
-        content = await page.content()
-        soup = BeautifulSoup(content, 'html.parser')
-        text = soup.get_text(separator=' ', strip=True)
-        # Win probability
-        for line in text.split('\n'):
-            low = line.strip()
-            if '%' in low and 'JEL' in low:
-                parts = low.split()
-                for i, p in enumerate(parts):
-                    if p == '%':
-                        try:
-                            prev = parts[i-1]
-                            val = float(prev)
-                            if 'win_prob_home_pct' not in data:
-                                data['win_prob_home_pct'] = val
-                            elif 'win_prob_away_pct' not in data:
-                                data['win_prob_away_pct'] = val
-                        except: pass
-            if 'Draw' in low and '%' in low:
-                parts = low.split()
-                for p in parts:
-                    try:
-                        data['win_prob_draw_pct'] = float(p.replace('%',''))
-                    except: pass
-        # Percentage fields
-        pct_fields = [
-            ("btts", "btts_pct"), ("over 1.5", "over15_pct"),
-            ("over 2.5", "over25_pct"), ("ht win", "ht_win_pct"),
-            ("fts", "fts_pct"), ("cs", "cs_pct")
-        ]
-        for line in text.split('\n'):
-            low = line.lower().strip()
-            for kw, field in pct_fields:
-                if kw in low and '%' in low:
-                    parts = low.split()
-                    for p in parts:
-                        if '%' in p:
-                            try:
-                                val = float(p.replace('%',''))
-                                f_home = f"home_{field}"
-                                f_away = f"away_{field}"
-                                if f_home not in data:
-                                    data[f_home] = val
-                                elif f_away not in data:
-                                    data[f_away] = val
-                            except: pass
-        # Team stats – matches played
-        for line in text.split('\n'):
-            low = line.lower().strip()
-            if 'matches played' in low:
-                parts = low.split()
-                for i, p in enumerate(parts):
-                    try:
-                        val = int(p)
-                        if 'home_mp' not in data:
-                            data['home_mp'] = val
-                        elif 'away_mp' not in data:
-                            data['away_mp'] = val
-                    except: pass
-            if 'total goals' in low:
-                parts = low.split()
-                for p in parts:
-                    try:
-                        val = int(p)
-                        if 'home_total_goals' not in data:
-                            data['home_total_goals'] = val
-                        elif 'away_total_goals' not in data:
-                            data['away_total_goals'] = val
-                    except: pass
-            if 'yellow cards' in low:
-                parts = low.split()
-                for i, p in enumerate(parts):
-                    try:
-                        val = int(p)
-                        if 'home_yellow_cards' not in data:
-                            data['home_yellow_cards'] = val
-                        elif 'away_yellow_cards' not in data:
-                            data['away_yellow_cards'] = val
-                    except: pass
-        # Goals scored / conceded averages
-        for line in text.split('\n'):
-            low = line.lower().strip()
-            if 'avg goals scored' in low or 'avg. goals scored' in low:
-                parts = low.split()
-                for p in parts:
-                    try:
-                        val = float(p)
-                        if 'home_avg_goals_scored' not in data:
-                            data['home_avg_goals_scored'] = val
-                        elif 'away_avg_goals_scored' not in data:
-                            data['away_avg_goals_scored'] = val
-                    except: pass
-            if 'avg goals conceded' in low or 'avg. goals conceded' in low:
-                parts = low.split()
-                for p in parts:
-                    try:
-                        val = float(p)
-                        if 'home_avg_goals_conceded' not in data:
-                            data['home_avg_goals_conceded'] = val
-                        elif 'away_avg_goals_conceded' not in data:
-                            data['away_avg_goals_conceded'] = val
-                    except: pass
-        # Total meetings from Previous meetings section
-        prev_lines = [l for l in text.split('\n') if 'previous meetings' in l.lower()]
-        for pl in prev_lines:
-            parts = pl.split()
-            for p in parts:
-                try:
-                    data['total_meetings'] = int(p)
-                    break
-                except: pass
-    except Exception as e:
-        print(f"  [H2H(new) Tab Parse Error] {e}")
-    return data
+        await page.waitForSelector('.sr-hth-0-teamsaverages__wrapper', {'timeout': 20000})
+    except Exception:
+        print("  [H2H(New) Tab] .sr-hth-0-teamsaverages__wrapper never mounted — returning empty")
+        return {}
+    # Also confirm textual content is there (guards against skeleton-only)
+    ok = await wait_for_stats_content(page, ['BTTS', 'Matches played'], timeout=10000)
+    if not ok:
+        print("  [H2H(New) Tab] BTTS / Matches played markers absent — returning empty")
+        return {}
+
+    return await page.evaluate(r"""
+        () => {
+            const out = {};
+            const q = (sel, ctx) => (ctx || document).querySelector(sel);
+            const qa = (sel, ctx) => Array.from((ctx || document).querySelectorAll(sel));
+            const txt = (el) => el ? (el.textContent || '').trim() : '';
+            const numOf = (s) => { const m = String(s).match(/-?\d+(?:\.\d+)?/); return m ? parseFloat(m[0]) : null; };
+            const snake = (s) => s.trim().toLowerCase()
+                                  .replace(/[^a-z0-9\s.%]/g, '')
+                                  .replace(/([a-z0-9])%/g, '$1_pct')  // Win% -> win_pct
+                                  .replace(/%/g, 'pct')                // BTTS values with % element
+                                  .replace(/\s+/g, '_')
+                                  .replace(/\./g, '')
+                                  .replace(/^_+|_+$/g, '');
+
+            // ============================================================
+            //  1. HEAD TO HEAD TEAM AVERAGES (with League comparison)
+            // ============================================================
+            const avgItems = qa('.sr-hth-0-teamsaverages__item');
+            for (const item of avgItems) {
+                const title = txt(item.querySelector('.sr-hth-0-teamsaverages__item-title span'));
+                if (!title) continue;
+                // If the item value has a "%" element, treat this as a percent metric
+                const hasPct = !!item.querySelector('.sr-hth-0-teamsaverages__item-value-percent');
+                let key = snake(title);
+                if (hasPct && !key.endsWith('_pct')) key = key + '_pct';
+
+                // main value (before the %)
+                const valueEl = item.querySelector('.sr-hth-0-teamsaverages__item-value');
+                const rawVal = valueEl ? (valueEl.childNodes[0] && valueEl.childNodes[0].nodeValue
+                                          ? valueEl.childNodes[0].nodeValue.trim()
+                                          : txt(valueEl)) : '';
+                const val = numOf(rawVal);
+                if (val !== null) out['hth_' + key] = val;
+
+                // League average (present for Goals Scored / BTTS / Over 1.5 / Over 2.5)
+                const leagueEl = item.querySelector('.sr-hth-0-teamsaverages__averages-value');
+                if (leagueEl) {
+                    const leagueVal = numOf(txt(leagueEl));
+                    if (leagueVal !== null) out['hth_league_' + key] = leagueVal;
+                }
+
+                // Team split (present for Total Cards / Corners)
+                const splitTeams = qa('.sr-hth-0-teamsaverages__team', item);
+                if (splitTeams.length >= 2) {
+                    const h = numOf(txt(splitTeams[0]));
+                    const a = numOf(txt(splitTeams[1]));
+                    if (h !== null) out['hth_home_' + key] = h;
+                    if (a !== null) out['hth_away_' + key] = a;
+                }
+            }
+
+            // ============================================================
+            //  2. WIN PROBABILITY (Home / Draw / Away)
+            // ============================================================
+            const wpBlock = q('.sr-hth-1-resultprobabilities__wrapper');
+            if (wpBlock) {
+                const nums = qa('.sr-win-probability__odds-labels-number-value', wpBlock)
+                             .map(el => txt(el)).map(numOf).filter(n => n !== null);
+                // The block renders values twice (label + large-badge); dedupe by taking
+                // the FIRST three unique values in DOM order (home / draw / away).
+                const seen = [];
+                for (const n of nums) {
+                    if (!seen.includes(n)) seen.push(n);
+                    if (seen.length === 3) break;
+                }
+                if (seen[0] !== undefined) {
+                    out.win_prob_home_pct = seen[0]; out.home_win_prob = seen[0];
+                    out.final_prob_home_pct = seen[0];
+                }
+                if (seen[1] !== undefined) {
+                    out.win_prob_draw_pct = seen[1]; out.draw_prob    = seen[1];
+                    out.final_prob_draw_pct = seen[1];
+                }
+                if (seen[2] !== undefined) {
+                    out.win_prob_away_pct = seen[2]; out.away_win_prob = seen[2];
+                    out.final_prob_away_pct = seen[2];
+                }
+                // If the first two happen to be equal (like 40, 40 large + small badge),
+                // grab the draw explicitly by class.
+                const drawEl = wpBlock.querySelector('.sr-win-probability__odds-labels-number-value.srm-draw-num');
+                if (drawEl) {
+                    const dv = numOf(txt(drawEl));
+                    if (dv !== null) { out.win_prob_draw_pct = dv; out.draw_prob = dv; }
+                }
+            }
+
+            // ============================================================
+            //  3. PREVIOUS MEETINGS (Home wins / Draws / Away wins)
+            // ============================================================
+            const pmHome  = q('.sr-hth-0-previous-meetings__pm-count.srt-base-1-home-1');
+            const pmDraw  = q('.sr-hth-0-previous-meetings__pm-count.srt-base-1-draw');
+            const pmAway  = q('.sr-hth-0-previous-meetings__pm-count.srt-base-1-away-1');
+            if (pmHome) out.home_wins = parseInt(txt(pmHome), 10);
+            if (pmDraw) out.draws     = parseInt(txt(pmDraw), 10);
+            if (pmAway) out.away_wins = parseInt(txt(pmAway), 10);
+            if (out.home_wins !== undefined && out.away_wins !== undefined && out.draws !== undefined) {
+                out.total_meetings = out.home_wins + out.draws + out.away_wins;
+            }
+
+            // ============================================================
+            //  4. PER-TEAM CARDS (POS, MP, PTS, WDL rows, HT Win/FTS/CS grid)
+            // ============================================================
+            const teamCards = qa('.sr-hth-team-form__wrapper');
+            // We fall back to team-info wrappers if the outer wrapper class differs
+            const cards = teamCards.length >= 2
+                          ? teamCards
+                          : qa('.sr-hth-team-info__wrapper').map(w => w.closest('.sr-hth-team-form__wrapper') || w.parentElement);
+
+            const prefixes = ['home', 'away'];
+            const wdlLabels = ['overall', 'home', 'away'];
+
+            cards.forEach((card, teamIdx) => {
+                if (teamIdx > 1) return;
+                const prefix = prefixes[teamIdx];
+
+                // ---- POS / MP / PTS ----
+                const pos = card.querySelector('.sr-hth-team-info__tournament-position .sr-hth-team-info__meta-value');
+                const mp  = card.querySelector('.sr-hth-team-info__tournament-matchesPlayed .sr-hth-team-info__meta-value');
+                const pts = card.querySelector('.sr-hth-team-info__tournament-points .sr-hth-team-info__meta-value');
+                if (pos) out[prefix + '_pos'] = parseInt(txt(pos), 10);
+                if (mp)  out[prefix + '_mp']  = parseInt(txt(mp), 10);
+                if (pts) out[prefix + '_pts'] = parseInt(txt(pts), 10);
+
+                // ---- 3 WDL lists (Overall / Home / Away) ----
+                const wdlLists = qa('.sr-hth-team-form-table__wdl-list', card);
+                wdlLists.slice(0, 3).forEach((list, i) => {
+                    const items = qa('.sr-bs-wdlbox__wrapper', list);
+                    const str = items.map(w => {
+                        if (w.classList.contains('srt-win'))  return 'W';
+                        if (w.classList.contains('srt-lose')) return 'L';
+                        if (w.classList.contains('srt-draw')) return 'D';
+                        return txt(w).slice(0, 1);
+                    }).join('');
+                    if (str) out[`${prefix}_last5_${wdlLabels[i]}`] = str;
+                });
+
+                // ---- HT Win% / FTS / CS 3x3 grid ----
+                const statsRows = qa('.sr-hth-team-form-table__table-section.srm-section-stats .sr-hth-team-form-table__section-row', card);
+                const rowLabels = ['overall', 'home', 'away'];
+                statsRows.slice(0, 3).forEach((row, i) => {
+                    const cells = qa('.sr-hth-team-form-table__cell', row);
+                    const suffix = rowLabels[i];
+                    const grab = (idx, key) => {
+                        if (!cells[idx]) return;
+                        const v = numOf(txt(cells[idx]));
+                        if (v !== null) out[`${prefix}_${key}_${suffix}`] = v;
+                    };
+                    grab(0, 'ht_win_pct');
+                    grab(1, 'fts_pct');
+                    grab(2, 'cs_pct');
+                });
+            });
+
+            // ============================================================
+            //  5. TEAM STATS 4-column table
+            //     Columns: Home HOME | Home OVERALL | Away OVERALL | Away AWAY
+            // ============================================================
+            const teamStatsRows = qa('.sr-hth-0-teamstatistics__row');
+            for (const row of teamStatsRows) {
+                const titleEl = row.querySelector('.sr-hth-0-teamstatistics__row-title-holder');
+                if (!titleEl) continue;
+                const label = txt(titleEl);
+                if (!label) continue;
+                const key = snake(label);
+
+                // Values live in .srm-start (home team) and .srm-end (away team)
+                const startBlock = row.querySelector('.sr-hth-0-teamstatistics__row-data.srm-start');
+                const endBlock   = row.querySelector('.sr-hth-0-teamstatistics__row-data.srm-end');
+
+                const pick = (block, teamClass, overallClass) => {
+                    if (!block) return null;
+                    // Prefer the LARGE responsive variant (contains the same value as small)
+                    const teamEl = block.querySelector(`.sr-hth-0-teamstatistics__value.srm-team.srm-large`)
+                                || block.querySelector(`.sr-hth-0-teamstatistics__value.srm-team.srm-small`);
+                    const overallEl = block.querySelector(`.sr-hth-0-teamstatistics__value.srm-overall`);
+                    return { teamVal: numOf(txt(teamEl)), overallVal: numOf(txt(overallEl)) };
+                };
+
+                const s = pick(startBlock);
+                const e = pick(endBlock);
+                if (s) {
+                    if (s.teamVal    !== null) out[`home_${key}_home`]    = s.teamVal;
+                    if (s.overallVal !== null) out[`home_${key}_overall`] = s.overallVal;
+                }
+                if (e) {
+                    if (e.teamVal    !== null) out[`away_${key}_away`]    = e.teamVal;
+                    if (e.overallVal !== null) out[`away_${key}_overall`] = e.overallVal;
+                }
+            }
+
+            // ============================================================
+            //  6. Recent match lists per team (from `.sr-hth-last-matches`)
+            // ============================================================
+            const recentCols = qa('.sr-hth-last-next-matches__team-column');
+            recentCols.slice(0, 2).forEach((col, i) => {
+                const prefix = i === 0 ? 'home' : 'away';
+                const matches = qa('.sr-hth-match__wrapper', col).map(m => ({
+                    date:   txt(m.querySelector('.sr-hth-match__date')),
+                    league: txt(m.querySelector('.sr-hth-match__tournament')),
+                    result: (() => {
+                        const w = m.querySelector('.sr-hth-match__wdl .sr-bs-wdlbox__wrapper');
+                        if (!w) return '';
+                        if (w.classList.contains('srt-win'))  return 'W';
+                        if (w.classList.contains('srt-lose')) return 'L';
+                        if (w.classList.contains('srt-draw')) return 'D';
+                        return txt(w).slice(0, 1);
+                    })(),
+                    home:  txt(m.querySelector('.sr-hth-match__home.srm-hide-on-small')) ||
+                           txt(m.querySelector('.sr-hth-match__home')),
+                    away:  txt(m.querySelector('.sr-hth-match__away.srm-hide-on-small')) ||
+                           txt(m.querySelector('.sr-hth-match__away')),
+                    score: (() => {
+                        const h = txt(m.querySelector('.sr-hth-match__score-home'));
+                        const a = txt(m.querySelector('.sr-hth-match__score-away'));
+                        return h && a ? `${h}:${a}` : '';
+                    })(),
+                }));
+                if (matches.length) out[`${prefix}_last_matches`] = matches;
+            });
+
+            // ============================================================
+            //  7. Legacy compatibility fields consumed by the analyser
+            // ============================================================
+            // Analyser uses these names in scoring:
+            if (out.home_last5_overall) out.home_form_last5 = out.home_last5_overall;
+            if (out.away_last5_overall) out.away_form_last5 = out.away_last5_overall;
+
+            // Map TEAM STATS row values into the flat legacy keys the analyser reads.
+            //   home_btts_pct / away_btts_pct  (from Both teams scored row, "home" = active, "overall" = averaged)
+            const mapAliases = [
+                ['both_teams_scored', 'btts_pct'],
+                ['over_15',           'over15_pct'],
+                ['over_25',           'over25_pct'],
+                ['ht_over_05',        'ht_over05_pct'],
+                ['ht_over_15',        'ht_over15_pct'],
+                ['matches_played',    'mp'],
+                ['win_pct',           'win_pct'],
+                ['total_goals',       'total_goals'],
+                ['avg_goals_scored',  'avg_goals_scored'],
+                ['avg_goals_conceded','avg_goals_conceded'],
+                ['yellow_cards',      'yellow_cards'],
+                ['total_cards',       'total_cards'],
+            ];
+            for (const [src, dst] of mapAliases) {
+                if (out[`home_${src}_home`]     !== undefined) out[`home_${dst}`] = out[`home_${src}_home`];
+                if (out[`away_${src}_away`]     !== undefined) out[`away_${dst}`] = out[`away_${src}_away`];
+            }
+
+            return out;
+        }
+    """)
+
+async def _click_livetable_menu(page, label):
+    """Click Overall/Home/Away tab inside the Table stats sub-tab."""
+    return await page.evaluate(
+        "(lbl) => {"
+        " const menus = document.querySelectorAll('.sr-livetable__menu');"
+        " for (const m of menus) {"
+        "   const s = m.querySelector('span');"
+        "   if (s && s.textContent.trim().toLowerCase() === lbl.toLowerCase()) {"
+        "     m.scrollIntoView({block:'center'}); m.click(); return true;"
+        "   }"
+        " }"
+        " return false;"
+        "}",
+        label,
+    )
+
+
+async def _read_livetable_rows(page):
+    """Read every data row of the currently-active .sr-livetable standings."""
+    return await page.evaluate(r"""
+        () => {
+            const rows = Array.from(document.querySelectorAll(
+                '.sr-livetable__tableRow.srm-dataRow'
+            ));
+            const out = [];
+            for (const tr of rows) {
+                const txt = (el) => el ? (el.textContent || '').trim() : '';
+                const numOf = (s) => {
+                    const m = String(s).match(/-?\d+/);
+                    return m ? parseInt(m[0], 10) : null;
+                };
+                // POS lives inside .sr-livetable__tablePosNum in most rows, but the
+                // ACTIVE (highlighted) row sometimes has additional wrapper structure.
+                // Fall back to the outer .srm-pos td text, minus any arrow icons.
+                let posEl = tr.querySelector('.sr-livetable__tablePosNum');
+                if (!posEl || !(posEl.textContent || '').trim()) {
+                    const posCell = tr.querySelector('td.srm-pos');
+                    if (posCell) {
+                        // Grab first numeric token in the cell
+                        posEl = { textContent: (posCell.textContent || '').match(/-?\d+/)?.[0] || '' };
+                    }
+                }
+                const nameEl = tr.querySelector('.sr-livetable__tableTeamName');
+                const abbrEl = tr.querySelector('.sr-livetable__tableTeamAbbr');
+                const cells  = Array.from(tr.querySelectorAll('td.sr-livetable__tableCell'));
+                // Cells go: [space, pos, team, P, W, D, L, GF:GA, DIFF, PTS, FORM, space]
+                const idxP    = cells.findIndex(c => c.getAttribute('title') === 'Matches played');
+                const idxW    = cells.findIndex(c => c.getAttribute('title') === 'win');
+                const idxD    = cells.findIndex(c => c.getAttribute('title') === 'Draw');
+                const idxL    = cells.findIndex(c => c.getAttribute('title') === 'loss');
+                const idxDiff = cells.findIndex(c => c.getAttribute('title') === 'Goal difference');
+                const idxPts  = cells.findIndex(c => c.getAttribute('title') === 'Points');
+                // GF:GA is the cell right before DIFF ('28:22' as its own text)
+                let gfGaText  = '';
+                if (idxDiff > 0) gfGaText = txt(cells[idxDiff - 1]);
+                let gf = null, ga = null;
+                const gm = gfGaText.match(/(\d+)\s*:\s*(\d+)/);
+                if (gm) { gf = parseInt(gm[1], 10); ga = parseInt(gm[2], 10); }
+                // FORM: 5 badges with srt-win/srt-draw/srt-lose
+                const formBadges = Array.from(tr.querySelectorAll('.sr-livetable__tableCellForm'));
+                const form = formBadges.map(b => {
+                    if (b.classList.contains('srt-win'))  return 'W';
+                    if (b.classList.contains('srt-lose')) return 'L';
+                    if (b.classList.contains('srt-draw')) return 'D';
+                    return (b.textContent || '').trim().slice(0, 1);
+                }).join('');
+                out.push({
+                    team_id:      tr.getAttribute('data-sr-team-id') || '',
+                    unique_id:    tr.getAttribute('data-sr-unique-team-id') || '',
+                    pos:          numOf(txt(posEl)),
+                    team:         txt(nameEl),
+                    team_abbr:    txt(abbrEl),
+                    p:            idxP    >= 0 ? numOf(txt(cells[idxP]))    : null,
+                    w:            idxW    >= 0 ? numOf(txt(cells[idxW]))    : null,
+                    d:            idxD    >= 0 ? numOf(txt(cells[idxD]))    : null,
+                    l:            idxL    >= 0 ? numOf(txt(cells[idxL]))    : null,
+                    gf, ga,
+                    diff:         idxDiff >= 0 ? numOf(txt(cells[idxDiff])) : null,
+                    pts:          idxPts  >= 0 ? numOf(txt(cells[idxPts]))  : null,
+                    form,
+                });
+            }
+            return out;
+        }
+    """)
+
+
+def _match_team_row(rows, team_name):
+    """Find the standings row whose team name / abbr matches (case-insensitive fuzzy)."""
+    if not team_name or not rows:
+        return None
+    tn = team_name.strip().lower()
+    # exact match first
+    for r in rows:
+        if r.get("team", "").strip().lower() == tn:
+            return r
+    # then substring (handles "FK Suduva Marijampole" vs "Suduva Marijampole")
+    for r in rows:
+        rname = r.get("team", "").strip().lower()
+        if rname and (rname in tn or tn in rname):
+            return r
+    # then abbreviation (e.g. "SUD")
+    tn_abbr = "".join(w[0] for w in tn.split() if w)[:3].upper()
+    for r in rows:
+        if r.get("team_abbr", "").upper() == tn_abbr:
+            return r
+    return None
+
+
+async def get_table_tab_data(page, home_team, away_team):
+    """
+    Extract the standings row for BOTH teams from the Table sub-tab, in all
+    three modes (Overall / Home / Away).  Missing rows are OMITTED.
+
+    Returns flat keys:
+      home_table_{overall|home|away}_{pos,p,w,d,l,gf,ga,diff,pts,form}
+      away_table_{overall|home|away}_{pos,p,w,d,l,gf,ga,diff,pts,form}
+    """
+    # Wait for the standings widget
+    try:
+        await page.waitForSelector('.sr-livetable__tableRow.srm-dataRow', {'timeout': 15000})
+    except Exception:
+        print("  [Table Tab] .sr-livetable did not mount — returning empty")
+        return {}
+
+    out = {}
+    for label, mode in (("Overall", "overall"), ("Home", "home"), ("Away", "away")):
+        clicked = await _click_livetable_menu(page, label)
+        if not clicked:
+            print(f"  [Table Tab] {label} toggle not found — skipping")
+            continue
+        # Let the table re-render
+        await asyncio.sleep(1.2)
+        rows = await _read_livetable_rows(page)
+        if not rows:
+            continue
+
+        for tprefix, team_name in (("home", home_team), ("away", away_team)):
+            row = _match_team_row(rows, team_name)
+            if not row:
+                continue
+            for k in ("pos", "p", "w", "d", "l", "gf", "ga", "diff", "pts", "form"):
+                v = row.get(k)
+                if v is not None and v != "":
+                    out[f"{tprefix}_table_{mode}_{k}"] = v
+    return out
+
 
 async def scrape_single_bet_detail(page, home_team, away_team):
     h2h_data = {}

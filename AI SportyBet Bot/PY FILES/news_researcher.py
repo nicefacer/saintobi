@@ -86,12 +86,20 @@ async def _settle_predictions(df, due_indices):
             home = str(row.get('HOME_TEAM', ''))
             away = str(row.get('AWAY_TEAM', ''))
             predicted = str(row.get('PREDICTION', ''))
+            market = str(row.get('MARKET', 'FT 1X2'))
+            match_url = str(row.get('MATCH_URL', '') or '')
             kickoff_dt = row.get('KICKOFF_DATETIME', '')
 
-            print(f"[Settle] Checking {home} vs {away}...")
+            print(f"[Settle] Checking {home} vs {away} [{market}]...")
 
-            # Try to find result from public livescore pages
-            actual_result = await _extract_result_from_public_pages(page, home, away, kickoff_dt)
+            actual_result = None
+            # Preferred: hit the specific match page we stored at prediction time.
+            if match_url and match_url.startswith('http'):
+                actual_result = await _extract_result_from_match_page(page, match_url, market)
+
+            # Fallback: livescore lookup (best-effort — verifies both team names).
+            if not actual_result:
+                actual_result = await _extract_result_from_public_pages(page, home, away, kickoff_dt, market)
 
             if actual_result:
                 is_correct = (predicted == actual_result)
@@ -161,89 +169,216 @@ async def _settle_predictions(df, due_indices):
         except Exception as e:
             print(f"[Settle] Learning engine error: {e}")
 
-async def _extract_result_from_public_pages(page, home_team, away_team, kickoff_dt):
+def _score_to_1x2(h, a):
+    if h > a:
+        return "1"
+    if a > h:
+        return "2"
+    return "X"
+
+
+async def _extract_result_from_match_page(page, match_url, market):
     """
-    Extract the final match result from public SportyBet livescore pages.
-    Tries multiple public URLs to find the result without login.
-    Returns '1' (home), 'X' (draw), '2' (away), or None if not found.
+    Load the SPECIFIC match page that we stored at prediction time and extract the
+    final score. For "HT 1X2" markets we take the half-time score; otherwise
+    full-time. Returns '1' / 'X' / '2' or None.
     """
-    # Normalize team names for matching
+    try:
+        print(f"  [Settle] Loading match page: {match_url[:80]}...")
+        try:
+            await page.goto(match_url, timeout=45000, waitUntil='networkidle0')
+        except Exception:
+            await page.goto(match_url, timeout=30000, waitUntil='domcontentloaded')
+        await stealth.stealth_sleep(2, 4)
+
+        # Query the DOM for score elements. SportyBet marks scores on match pages
+        # with specific data-op attributes; we try several selectors defensively.
+        score_data = await page.evaluate(r"""
+            () => {
+                const out = { ft_h: null, ft_a: null, ht_h: null, ht_a: null,
+                              status: '', text_score: '' };
+                const grabInt = (el) => {
+                    if (!el) return null;
+                    const m = (el.textContent || '').match(/-?\d+/);
+                    return m ? parseInt(m[0], 10) : null;
+                };
+                // Full-time score (common selectors)
+                out.ft_h = grabInt(document.querySelector('[data-op="event-score-home"]'))
+                        ?? grabInt(document.querySelector('.home-score'))
+                        ?? grabInt(document.querySelector('.m-score-home'));
+                out.ft_a = grabInt(document.querySelector('[data-op="event-score-away"]'))
+                        ?? grabInt(document.querySelector('.away-score'))
+                        ?? grabInt(document.querySelector('.m-score-away'));
+
+                // Half-time score (in parentheses or a dedicated container)
+                out.ht_h = grabInt(document.querySelector('[data-op="event-ht-home"]'))
+                        ?? grabInt(document.querySelector('.ht-home'));
+                out.ht_a = grabInt(document.querySelector('[data-op="event-ht-away"]'))
+                        ?? grabInt(document.querySelector('.ht-away'));
+
+                const statusEl = document.querySelector('[data-op="event-status"], .m-event-status');
+                if (statusEl) out.status = (statusEl.textContent || '').trim();
+
+                // Look for a "FT" or "Ended" marker near a plain "H-A" text score
+                const body = (document.body.innerText || '').slice(0, 4000);
+                const m = body.match(/(?:FT|Ended|Full[- ]?Time)[^\d]{0,30}(\d+)\s*[-–:]\s*(\d+)/i);
+                if (m) out.text_score = `${m[1]}-${m[2]}`;
+                if (!out.text_score) {
+                    const m2 = body.match(/(?:HT|Half[- ]?Time)[^\d]{0,30}(\d+)\s*[-–:]\s*(\d+)/i);
+                    if (m2) out.text_score = `HT:${m2[1]}-${m2[2]}`;
+                }
+                return out;
+            }
+        """)
+
+        if not score_data:
+            return None
+
+        status = (score_data.get('status') or '').lower()
+        is_ht_market = market.strip().upper().startswith('HT')
+
+        # HT market → use HT score if present
+        if is_ht_market:
+            if score_data.get('ht_h') is not None and score_data.get('ht_a') is not None:
+                return _score_to_1x2(score_data['ht_h'], score_data['ht_a'])
+            ts = score_data.get('text_score') or ''
+            m = re.match(r'HT:(\d+)-(\d+)', ts)
+            if m:
+                return _score_to_1x2(int(m.group(1)), int(m.group(2)))
+            return None
+
+        # FT market → only accept if the match has actually ended
+        ft_h = score_data.get('ft_h')
+        ft_a = score_data.get('ft_a')
+        ended = any(k in status for k in ('ended', 'ft', 'full')) or 'FT' in (score_data.get('text_score') or '')
+        if ft_h is not None and ft_a is not None and ended:
+            return _score_to_1x2(ft_h, ft_a)
+
+        ts = score_data.get('text_score') or ''
+        m = re.match(r'(\d+)-(\d+)$', ts)
+        if m:
+            return _score_to_1x2(int(m.group(1)), int(m.group(2)))
+
+        return None
+    except Exception as e:
+        print(f"  [Settle] Error loading match page: {e}")
+        return None
+
+
+async def _extract_result_from_public_pages(page, home_team, away_team, kickoff_dt, market):
+    """
+    Fallback: search public livescore pages. Requires BOTH team names to appear,
+    and picks a score adjacent to them (not the first \d+-\d+ found on the page).
+    """
     home_norm = home_team.lower().replace(' ', '').replace('-', '')
     away_norm = away_team.lower().replace(' ', '').replace('-', '')
 
-    # Try livescore.sportybet.com first
     livescore_urls = [
         "https://livescore.sportybet.com/en/sport/1",
-        "https://www.sportybet.com/ng/liveResult/"
+        "https://www.sportybet.com/ng/liveResult/",
     ]
 
     for url in livescore_urls:
         try:
-            print(f"  [Settle] Trying {url}...")
+            print(f"  [Settle] Fallback search on {url}...")
             await page.goto(url, timeout=30000, waitUntil='networkidle0')
             await stealth.stealth_sleep(2, 4)
 
             html = await page.content()
-            soup = BeautifulSoup(html, 'html.parser')
-            text = soup.get_text(separator=' ', strip=True).lower()
+            text_raw = BeautifulSoup(html, 'html.parser').get_text(separator=' ', strip=True)
+            text_low = text_raw.lower()
 
-            # Check if both team names appear on the page
-            if home_norm in text or away_norm in text:
-                # Look for score patterns
-                score_pattern = r'(\d+)\s*[-–:]\s*(\d+)'
-                scores = re.findall(score_pattern, text)
+            # Require BOTH team names to be present
+            if home_norm not in text_low.replace(' ', '').replace('-', '') \
+               or away_norm not in text_low.replace(' ', '').replace('-', ''):
+                continue
 
-                if scores:
-                    # Try to find the score associated with our match
-                    # Look for the score closest to team names
-                    for h_score, a_score in scores:
-                        h, a = int(h_score), int(a_score)
-                        if 0 <= h <= 20 and 0 <= a <= 20:
-                            # Verify this is likely our match by checking context
-                            score_context = f"{h}-{a}"
-                            if score_context in text:
-                                if h > a:
-                                    result = "1"
-                                elif a > h:
-                                    result = "2"
-                                else:
-                                    result = "X"
-                                print(f"  [Settle] Found result: {h}-{a} ({result}) from {url}")
-                                return result
+            # Find a score adjacent to the home team name
+            pattern = re.compile(
+                re.escape(home_team) + r'[^\d]{0,40}(\d{1,2})\s*[-–:]\s*(\d{1,2})',
+                re.IGNORECASE,
+            )
+            m = pattern.search(text_raw)
+            if not m:
+                pattern_r = re.compile(
+                    r'(\d{1,2})\s*[-–:]\s*(\d{1,2})[^\d]{0,40}' + re.escape(away_team),
+                    re.IGNORECASE,
+                )
+                m = pattern_r.search(text_raw)
+            if not m:
+                continue
 
+            h, a = int(m.group(1)), int(m.group(2))
+            if not (0 <= h <= 20 and 0 <= a <= 20):
+                continue
+            result = _score_to_1x2(h, a)
+            print(f"  [Settle] Fallback found {h}-{a} → {result}")
+            return result
         except Exception as e:
             print(f"  [Settle] Error accessing {url}: {e}")
             continue
 
-    # If not found on livescore pages, return None
     print(f"  [Settle] Result not found on public pages")
     return None
 
+def _num(row, key, default=0):
+    v = row.get(key)
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return default
+    try:
+        return float(v)
+    except (ValueError, TypeError):
+        return default
+
+
 def _build_settlement_log(row, actual_result, is_correct):
-    """Build a decision log entry from a settled prediction."""
+    """
+    Build a decision log entry from a settled prediction.
+    Pulls the real feature values persisted on the pending row (see
+    _save_pending_predictions) so the learning engine sees ground truth
+    aligned with real features — not zeros.
+    """
+    total_meetings = _num(row, 'TOTAL_MEETINGS', 0)
+    home_wins = _num(row, 'HOME_WINS', 0)
+    away_wins = _num(row, 'AWAY_WINS', 0)
+    draws = _num(row, 'DRAWS', 0)
+
+    home_form = str(row.get('HOME_FORM_LAST5', '') or '')
+    away_form = str(row.get('AWAY_FORM_LAST5', '') or '')
+
     return {
         "TIMESTAMP": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "HOME_TEAM": row.get('HOME_TEAM', ''),
         "AWAY_TEAM": row.get('AWAY_TEAM', ''),
         "ODDS_TYPE": "standard",
         "FT_1": row.get('FT_1'), "FT_X": row.get('FT_X'), "FT_2": row.get('FT_2'),
-        "HT_1": None, "HT_X": None, "HT_2": None,
+        "HT_1": row.get('HT_1'), "HT_X": row.get('HT_X'), "HT_2": row.get('HT_2'),
         "BOOKED": 1,
-        "PREDICTED_MARKET": row.get('MARKET', '1X2'),
+        "PREDICTED_MARKET": row.get('MARKET', 'FT_1X2'),
         "PREDICTED": row.get('PREDICTION', ''),
         "CONFIDENCE": row.get('CONFIDENCE', 0),
         "SKIP_REASON": "",
-        "BOOKING_CODE": "",
+        # Stable booking code so learning_engine can group re-runs correctly
+        "BOOKING_CODE": f"P-{row.get('HOME_TEAM','')}-{row.get('AWAY_TEAM','')}-{row.get('KICKOFF_DATETIME','')}-{row.get('MARKET','')}",
         "ACTUAL_RESULT": actual_result,
         "WAS_CORRECT": is_correct,
-        "HOME_WIN_PCT_H2H": 0, "AWAY_WIN_PCT_H2H": 0, "DRAW_PCT_H2H": 0,
-        "TOTAL_MEETINGS": 0,
-        "WP_HOME": 0, "WP_DRAW": 0, "WP_AWAY": 0,
-        "HOME_FORM_WINS": 0, "AWAY_FORM_WINS": 0,
-        "HOME_FORM_LOSSES": 0, "AWAY_FORM_LOSSES": 0,
-        "HOME_BTTS_PCT": 0, "AWAY_BTTS_PCT": 0,
-        "HOME_OVER25_PCT": 0, "AWAY_OVER25_PCT": 0,
-        "HOME_AVG_GOALS": 0, "AWAY_AVG_GOALS": 0,
+        "HOME_WIN_PCT_H2H": (home_wins / total_meetings) if total_meetings > 0 else 0,
+        "AWAY_WIN_PCT_H2H": (away_wins / total_meetings) if total_meetings > 0 else 0,
+        "DRAW_PCT_H2H":     (draws / total_meetings) if total_meetings > 0 else 0,
+        "TOTAL_MEETINGS":   total_meetings,
+        "WP_HOME": _num(row, 'HOME_WIN_PROB'),
+        "WP_DRAW": _num(row, 'DRAW_PROB'),
+        "WP_AWAY": _num(row, 'AWAY_WIN_PROB'),
+        "HOME_FORM_WINS":   home_form.count('W'),
+        "AWAY_FORM_WINS":   away_form.count('W'),
+        "HOME_FORM_LOSSES": home_form.count('L'),
+        "AWAY_FORM_LOSSES": away_form.count('L'),
+        "HOME_BTTS_PCT":    _num(row, 'HOME_BTTS_PCT'),
+        "AWAY_BTTS_PCT":    _num(row, 'AWAY_BTTS_PCT'),
+        "HOME_OVER25_PCT":  _num(row, 'HOME_OVER25_PCT'),
+        "AWAY_OVER25_PCT":  _num(row, 'AWAY_OVER25_PCT'),
+        "HOME_AVG_GOALS":   _num(row, 'HOME_AVG_GOALS'),
+        "AWAY_AVG_GOALS":   _num(row, 'AWAY_AVG_GOALS'),
         "HOME_AVG_CONCEDED": 0, "AWAY_AVG_CONCEDED": 0,
         "HOME_HT_WIN_PCT": 0, "AWAY_HT_WIN_PCT": 0,
         "HOME_FTS_PCT": 0, "AWAY_FTS_PCT": 0,

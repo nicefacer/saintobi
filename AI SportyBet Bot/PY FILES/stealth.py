@@ -39,7 +39,6 @@ def stealth_args():
         '--disable-backgrounding-occluded-windows',
         '--disable-renderer-backgrounding',
         '--disable-dev-shm-usage',
-        '--disable-web-security',
         '--no-first-run',
         '--no-default-browser-check',
         '--disable-features=IsolateOrigins,site-per-process',
