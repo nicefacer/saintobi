@@ -181,7 +181,7 @@ EXCEPTION_CONFIDENCE = {
 
 def _match_exception(odds_value, target):
     try:
-        return abs(float(odds_value) - target) <= 0.02
+        return abs(float(odds_value) - target) <= 0.005
     except (ValueError, TypeError):
         return False
 
